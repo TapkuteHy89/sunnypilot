@@ -33,6 +33,8 @@ class DesireHelper:
     self.prev_one_blinker = False
     self.require_fresh_nudge = require_fresh_nudge
     self.wait_for_nudge_release = False
+    self.prev_steering_pressed = False
+    self.steering_pressed = False
     self.desire = log.Desire.none
     self.alc = AutoLaneChangeController(self, nudge_only=require_fresh_nudge)
     self.lane_turn_controller = LaneTurnController(self)
@@ -100,6 +102,10 @@ class DesireHelper:
     one_blinker = left_blinker != right_blinker
     below_lane_change_speed = v_ego < LANE_CHANGE_SPEED_MIN
 
+    # only count steering presses that start after engaging
+    self.steering_pressed = lateral_active and carstate.steeringPressed and (self.steering_pressed or not self.prev_steering_pressed)
+    self.prev_steering_pressed = carstate.steeringPressed
+
     # Lane turn controller update
     self.lane_turn_controller.update_lane_turn(blindspot_left=carstate.leftBlindspot, blindspot_right=carstate.rightBlindspot,
                                                left_blinker=carstate.leftBlinker, right_blinker=carstate.rightBlinker, v_ego=v_ego)
@@ -132,7 +138,7 @@ class DesireHelper:
         # a nudge lane change. Wait for an observed release before rearming.
         if not carstate.steeringPressed:
           self.wait_for_nudge_release = False
-        torque_applied = not self.wait_for_nudge_release and carstate.steeringPressed and \
+        torque_applied = not self.wait_for_nudge_release and self.steering_pressed and \
                          ((carstate.steeringTorque > 0 and self.lane_change_direction == LaneChangeDirection.left) or
                           (carstate.steeringTorque < 0 and self.lane_change_direction == LaneChangeDirection.right))
 

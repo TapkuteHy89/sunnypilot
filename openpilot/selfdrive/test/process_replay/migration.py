@@ -10,7 +10,7 @@ import argparse
 from openpilot.cereal import messaging, log
 from opendbc.car.structs import car
 from opendbc.car.fingerprints import MIGRATION
-from opendbc.car.toyota.values import EPS_SCALE, ToyotaSafetyFlags
+from opendbc.car.toyota.values import CAR as TOYOTA, EPS_SCALE, ToyotaSafetyFlags
 from opendbc.car.ford.values import CAR as FORD, FordFlags, FordSafetyFlags
 from opendbc.car.hyundai.values import HyundaiSafetyFlags
 from opendbc.car.gm.values import GMSafetyFlags
@@ -102,8 +102,7 @@ def migration(inputs: list[str], product: str|None=None):
     @functools.wraps(func)
     def wrapper(*args, **kwargs):
       return func(*args, **kwargs)
-    wrapper.inputs = inputs
-    wrapper.product = product
+    vars(wrapper).update(inputs=inputs, product=product)
     return wrapper
   return decorator
 
@@ -189,7 +188,7 @@ def migrate_liveTracks(msgs):
   return ops, [], []
 
 
-@migration(inputs=["liveLocationKalmanDEPRECATED"], product="deviceMotion")
+@migration(inputs=["liveLocationKalman"], product="deviceMotion")
 def migrate_liveLocationKalman(msgs):
   nans = [float('nan')] * 3
   ops = []
@@ -199,12 +198,12 @@ def migrate_liveLocationKalman(msgs):
     m.logMonoTime = msg.logMonoTime
     m.deviceMotion.timestamp = msg.logMonoTime
     for field in ["orientationNED", "velocityDevice", "accelerationDevice", "angularVelocityDevice"]:
-      lp_field, llk_field = getattr(m.deviceMotion, field), getattr(msg.liveLocationKalmanDEPRECATED, field)
+      lp_field, llk_field = getattr(m.deviceMotion, field), getattr(msg.liveLocationKalman, field)
       lp_field.x, lp_field.y, lp_field.z = llk_field.value or nans
       lp_field.xStd, lp_field.yStd, lp_field.zStd = llk_field.std or nans
       lp_field.valid = llk_field.valid
     for flag in ["inputsOK", "posenetOK", "sensorsOK"]:
-      setattr(m.deviceMotion, flag, getattr(msg.liveLocationKalmanDEPRECATED, flag))
+      setattr(m.deviceMotion, flag, getattr(msg.liveLocationKalman, flag))
     ops.append((index, as_reader(m)))
   return ops, [], []
 
@@ -310,8 +309,8 @@ def migrate_carOutput(msgs):
 def migrate_pandaStates(msgs):
   # TODO: safety param migration should be handled automatically
   safety_param_migration = {
-    "TOYOTA_PRIUS": EPS_SCALE["TOYOTA_PRIUS"] | ToyotaSafetyFlags.STOCK_LONGITUDINAL,
-    "TOYOTA_RAV4": EPS_SCALE["TOYOTA_RAV4"] | ToyotaSafetyFlags.ALT_BRAKE,
+    "TOYOTA_PRIUS": EPS_SCALE[TOYOTA.TOYOTA_PRIUS] | ToyotaSafetyFlags.STOCK_LONGITUDINAL,
+    "TOYOTA_RAV4": EPS_SCALE[TOYOTA.TOYOTA_RAV4] | ToyotaSafetyFlags.ALT_BRAKE,
     "KIA_EV6": HyundaiSafetyFlags.EV_GAS | HyundaiSafetyFlags.CANFD_LKA_STEER_MSG,
     "CHEVROLET_VOLT": GMSafetyFlags.EV,
     "CHEVROLET_BOLT_EUV": GMSafetyFlags.EV | GMSafetyFlags.HW_CAM,
@@ -324,7 +323,7 @@ def migrate_pandaStates(msgs):
   assert CP is not None, "carParams message not found"
   fingerprint = MIGRATION.get(CP.carFingerprint, CP.carFingerprint)
   if fingerprint in safety_param_migration:
-    safety_param = safety_param_migration[fingerprint].value
+    safety_param = int(safety_param_migration[fingerprint])
   elif len(CP.safetyConfigs):
     safety_param = CP.safetyConfigs[0].safetyParam
     if CP.safetyConfigs[0].deprecated.safetyParam != 0:

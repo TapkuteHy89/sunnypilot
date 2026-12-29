@@ -138,6 +138,9 @@ struct ModelManagerSP @0xaedffd8f31e7b55d {
     status @0 :DownloadStatus;
     progress @1 :Float32;
     eta @2 :UInt32;
+    speed @3 :Float32;
+    canceling @4 :Bool;
+    resuming @5 :Bool;
   }
 
   struct Chunk {
@@ -529,6 +532,17 @@ struct CarrotMan @0xcb9fd56c7057593a {
   navigationActive @43 :Bool;
   navigationSource @44 :Text;
 }
+struct GpsLocationSP @0xcd96dafb67a082d0 {
+  latitude @0 :Float64;
+  longitude @1 :Float64;
+  speed @2 :Float32;
+  bearingDeg @3 :Float32;
+  horizontalAccuracy @4 :Float32;  # m
+  bearingAccuracyDeg @5 :Float32;
+  hasFix @6 :Bool;
+  gpsOK @7 :Bool;  # a raw fix arrived in the last 2 s
+  fused @8 :Bool;  # false while passing the raw fix through
+}
 
 struct AmapNavi @0xc2243c65e0340384 {
   leftBlind @0 :Int32;
@@ -552,9 +566,6 @@ struct NavInstructionCarrot @0x9ccdc8676701b412 {
     type @1 :Text;
     modifier @2 :Text;
   }
-}
-
-struct CustomReserved13 @0xcd96dafb67a082d0 {
 }
 
 struct CustomReserved14 @0xb057204d7deadf3f {

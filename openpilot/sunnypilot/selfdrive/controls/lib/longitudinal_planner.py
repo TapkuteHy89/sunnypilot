@@ -12,6 +12,7 @@ from openpilot.common.constants import CV
 from openpilot.selfdrive.car.cruise import V_CRUISE_MAX
 from openpilot.selfdrive.controls.lib.baic_stop_distance import VISION_FOLLOW_MAX_GAP_NS
 from openpilot.selfdrive.controls.lib.e2e_longitudinal import baic_follow_lead_in_path
+from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed
 from openpilot.sunnypilot.selfdrive.controls.lib.e2e_alerts_helper import E2EAlertsHelper
 from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.smart_cruise_control import SmartCruiseControl
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_assist import SpeedLimitAssist
@@ -44,8 +45,19 @@ def baic_following_owns_curve_speed(sm):
              for lead in (radar.leadOne, radar.leadTwo))
 
 
+class NoCurveSpeed:
+  def reset(self):
+    pass
+
+  def update(self, model, roll) -> float:
+    return 0.0
+
+
 class LongitudinalPlannerSP:
+  dt: float
+
   def __init__(self, CP: structs.CarParams, CP_SP: structs.CarParamsSP, mpc):
+    self.CP = CP
     self.events_sp = EventsSP()
     self.scc = SmartCruiseControl(CP.brand)
     self.baic_curve_following = CP.brand == "baic" and CP.openpilotLongitudinalControl
@@ -54,6 +66,7 @@ class LongitudinalPlannerSP:
     self.generation = int(model_bundle.generation) if (model_bundle := get_active_bundle()) else None
     self.source = LongitudinalPlanSource.cruise
     self.e2e_alerts_helper = E2EAlertsHelper()
+    self.openpilot_longitudinal = CP.openpilotLongitudinalControl
 
     self.output_v_target = 0.
     self.output_a_target = 0.
@@ -98,7 +111,14 @@ class LongitudinalPlannerSP:
     self.output_v_target, self.output_a_target = targets[self.source]
     return self.output_v_target, self.output_a_target
 
+  def _update_curve_speed(self) -> None:
+    # with Smart Cruise Control vision on, curve slowdown is its job, not upstream's e2e curve offset
+    scc_curves = self.CP.brand == "baic" or (self.scc.vision.enabled and self.openpilot_longitudinal)
+    if scc_curves != isinstance(self.curve_speed, NoCurveSpeed):
+      self.curve_speed = NoCurveSpeed() if scc_curves else CurveSpeed(self.dt)
+
   def update(self, sm: messaging.SubMaster, carrot=None) -> None:
+    self._update_curve_speed()
     self.events_sp.clear()
     self.e2e_alerts_helper.update(sm, self.events_sp)
     # Merge carrot traffic events into SP events channel

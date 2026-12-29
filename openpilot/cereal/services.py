@@ -99,8 +99,9 @@ _services: dict[str, tuple] = {
   "mapdExtendedOut": (False, 1., None, QueueSize.BIG),
   "mapdIn": (False, 0., None, QueueSize.BIG),
   "mapdOut": (True, 20., 20, QueueSize.BIG),
-  "modelDataV2SP": (True, 20., None, QueueSize.BIG),
   "liveLocationKalman": (True, 20.),
+  "modelDataV2SP": (True, 20., 10, QueueSize.BIG),
+  "gpsLocationSP": (True, 20., 20),
 
   # Carrot/NaviPilot phone projection and navigation.
   "carrotMan": (True, 10., 1),
