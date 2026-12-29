@@ -415,6 +415,10 @@ void pandad_run(Panda *panda) {
   // Main loop: receive CAN first, then process lower priority panda and peripheral state.
   while (!do_exit) {
     can_recv(panda, &pm);
+    if (!panda->comms_connected() || !panda->comms_healthy()) {
+      do_exit = true;
+      break;
+    }
 
     // Process peripheral state at 20 Hz
     if (rk.frame() % 5 == 0) {
