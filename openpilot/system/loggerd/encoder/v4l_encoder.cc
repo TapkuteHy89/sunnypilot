@@ -8,7 +8,11 @@
 #include "common/util.h"
 #include "common/timing.h"
 
+#if __has_include(<media/msm_media_info.h>)
 #include <media/msm_media_info.h>
+#else
+#include <msm_media_info.h>
+#endif
 
 // has to be in this order
 #include <linux/v4l2-controls.h>
