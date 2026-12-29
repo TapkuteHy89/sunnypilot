@@ -764,6 +764,7 @@ struct RadarState @0x9a185389d6fdd05f {
       vLat @7 :Float32;
       fcw @10 :Bool;
     }
+    baicProjectionLimited @16 :Bool;  # radar projection failed range/camera corroboration
   }
 
   deprecated :group {

@@ -231,6 +231,14 @@ def baic_radar_filter_transient(track, v_ego, model) -> bool:
 
 
 def limit_baic_radar_accel_outlier(track, lead, v_ego, model, fused):
+  if baic_near_radar_filter_transient(track, v_ego, model):
+    camera_relative_speed = min(hypothesis.v[0] - model.velocity.x[0] for hypothesis in (model.leadsV3[0], model.leadsV3[1]))
+    # Distance, current radar speed, and both camera hypotheses show little
+    # closing. Discard the transient in the velocity/acceleration projection.
+    fused["vLeadK"] = min(track.vLead, v_ego + camera_relative_speed)
+    fused["aLeadK"] = -1.0
+    fused["baicProjectionLimited"] = True
+    return
   if baic_radar_filter_transient(track, v_ego, model):
     fused["aLeadK"] = -2.5
   # A filter transient can persist after the measured range stops closing.
@@ -246,6 +254,17 @@ def limit_baic_radar_accel_outlier(track, lead, v_ego, model, fused):
     track.baic_accel_outlier_until = track.cnt + round(1.25 / DT_MDL)
   if track.cnt < track.baic_accel_outlier_until and track.aLeadK < -1.5:
     fused["aLeadK"] = -1.5
+
+
+def baic_near_radar_filter_transient(track, v_ego, model) -> bool:
+  if (not isinstance(track, Track) or not track.aLeadK < -2.5 or not v_ego >= 45. / 3.6 or
+      not max(18., 1.2 * v_ego) <= track.dRel < 40. or not -1. <= track.vRel <= 6. or
+      not baic_steady_vision_agrees(model) or not track.baic_range_is_nearly_steady()):
+    return False
+  return all(lead.prob >= .85 and len(lead.a) and lead.a[0] >= -.5 and
+             0. < lead.vStd[0] <= 2. and abs(lead.x[0] - RADAR_TO_CAMERA - track.dRel) <= 5. and
+             -1.5 <= lead.v[0] - model.velocity.x[0] <= 3.
+             for lead in (model.leadsV3[0], model.leadsV3[1]))
 
 
 def match_vision_to_track(v_ego: float, lead: capnp._DynamicStructReader, tracks: dict[int, Track], *,
@@ -366,8 +385,9 @@ def get_lead(v_ego: float, ready: bool, tracks: dict[int, Track], lead_msg: capn
 
 def get_custom_yrel(CP: structs.CarParams, CP_SP: structs.CarParamsSP, lead_dict: dict[str, Any],
                     lead_msg: capnp._DynamicStructReader) -> dict[str, Any]:
-  # BAIC radar provides A/D azimuth bounds. Initialize yRel from the matched
-  # camera lead, then fuse_baic_lateral can refine it when the bounds agree.
+  # BAIC radar distance/velocity are validated, but its lateral position is not.
+  # Only replace yRel after the normal radar-camera sanity match has succeeded;
+  # this keeps radar-only low-speed braking disabled for an unconfirmed object.
   if CP.brand == "baic":
     lead_dict['yRel'] = float(-lead_msg.y[0])
   elif CP.brand == "hyundai" and (CP_SP.flags & HyundaiFlagsSP.ENHANCED_SCC or

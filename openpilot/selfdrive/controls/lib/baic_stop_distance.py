@@ -80,7 +80,7 @@ class BaicVisionFollow:
     if model_ns - self.first_model_ns < VISION_FOLLOW_CONFIRM_NS:
       return None
 
-    t_follow = get_T_FOLLOW(personality)
+    t_follow = get_T_FOLLOW(personality, baic=True)
     v_lead = max(0.0, v_ego + lead.vRel)
     desired_gap = get_safe_obstacle_distance(v_ego, t_follow) - get_stopped_equivalence_factor(v_lead)
     if lead.dRel >= desired_gap:
@@ -197,7 +197,7 @@ class BaicVisionApproach:
     if self.last_brake == 0.0 and model_ns - self.first_ns < VISION_FOLLOW_CONFIRM_NS:
       return None
 
-    t_follow = get_T_FOLLOW(personality)
+    t_follow = get_T_FOLLOW(personality, baic=True)
     gap = get_safe_obstacle_distance(v_ego, t_follow) - get_stopped_equivalence_factor(observation.lead_speed)
     available_distance = observation.distance - closing * max(actuator_delay, 0.0)
     margin = gap - available_distance
@@ -264,7 +264,7 @@ class BaicHighSpeedApproach:
       self.reset()
       return None
 
-    t_follow = get_T_FOLLOW(personality)
+    t_follow = get_T_FOLLOW(personality, baic=True)
     preview = HIGH_SPEED_APPROACH_PREVIEW_S + actuator_delay
     v_ego_stop_distance = get_safe_obstacle_distance(v_ego, t_follow)
     coast = None
@@ -382,7 +382,7 @@ def get_baic_stop_distance_accel(v_ego: float, v_lead: float, d_rel: float, pers
       v_ego - v_lead < BAIC_STOP_GUARD_MIN_CLOSING_SPEED or d_rel <= 0.0):
     return None
 
-  t_follow = get_T_FOLLOW(personality)
+  t_follow = get_T_FOLLOW(personality, baic=True)
   desired_distance = (get_safe_obstacle_distance(v_ego, t_follow) -
                       get_stopped_equivalence_factor(v_lead))
   if d_rel >= desired_distance:

@@ -9,6 +9,7 @@ from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.realtime import DT_MDL
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.selfdrive.controls.lib.accel_boost import AccelBoost
+from openpilot.selfdrive.controls.lib.baic_accel_boost import BaicAccelBoost
 from openpilot.selfdrive.controls.lib.baic_radar_follow import (
   BaicLeadTransition, BaicRadarHandoff, MAX_RADAR_AGE_NS, baic_closing_radar_overlaps_path, baic_uncertain_radar_approach,
   closing_echo_during_transition,
@@ -45,6 +46,48 @@ A_FORCE_DECEL_MIN = -1.2  # unresponsive driver, soft disable
 CONTROL_N_T_IDX = ModelConstants.T_IDXS[:CONTROL_N]
 
 
+BAIC_CURVE_PREVIEW_LAT_ACCEL = 1.10
+BAIC_CURVE_PREVIEW_MAX_DECEL = 0.85
+BAIC_CURVE_PREVIEW_CONFIRM_S = 0.25
+BAIC_CURVE_PREVIEW_JERK = 0.85
+
+
+def baic_curve_preview_accel(model, speed):
+  if speed < 30. / 3.6 or str(model.meta.laneChangeState) != "off" or len(model.laneLineProbs) != 4:
+    return 0.
+  left, right = model.laneLineProbs[1], model.laneLineProbs[2]
+  if max(left, right) < .75 and min(left, right) < .55:
+    return 0.
+
+  distance = np.asarray(model.position.x, dtype=float)
+  velocity = np.asarray(model.velocity.x, dtype=float)
+  yaw_rate = np.asarray(model.orientationRate.z, dtype=float)
+  if distance.size < 3 or distance.shape != velocity.shape or distance.shape != yaw_rate.shape:
+    return 0.
+  usable = np.isfinite(distance) & np.isfinite(velocity) & np.isfinite(yaw_rate) & (velocity >= 3.)
+  curvature = np.divide(yaw_rate, velocity, out=np.zeros_like(yaw_rate), where=usable)
+  first, middle, last = curvature[:-2], curvature[1:-1], curvature[2:]
+  # A bend needs three consecutive points turning the same way.
+  d = distance[1:-1]
+  consistent = ((first * middle > 0.) & (middle * last > 0.) &
+                (distance[:-2] < d) & (d < distance[2:]))
+  ahead = consistent & (d >= max(8., .55 * speed)) & (d <= 4. * speed)
+  if not ahead.any():
+    return 0.
+  sustained_curvature = np.minimum(np.minimum(abs(first[ahead]), abs(middle[ahead])), abs(last[ahead]))
+  bend_speed_sq = np.maximum((20. / 3.6)**2, BAIC_CURVE_PREVIEW_LAT_ACCEL / sustained_curvature)
+  usable_distance = np.maximum(d[ahead] - .5 * speed, .8 * speed)
+  required_accel = (bend_speed_sq - speed**2) / (2. * usable_distance)
+  return float(np.clip(required_accel.min(), -BAIC_CURVE_PREVIEW_MAX_DECEL, 0.))
+
+
+def baic_curve_steering_shortfall(control, speed, predicted_lat_acc):
+  target = control.actuators.curvature * speed**2
+  measured = control.currentCurvature * speed**2
+  return (speed >= 30. / 3.6 and abs(control.actuators.torque) >= .9 and predicted_lat_acc >= 1.6 and
+          target * measured > 0. and abs(measured) >= .7 and abs(target) - abs(measured) >= .25)
+
+
 def get_cruise_accel(v_cruise, v_ego, a_cruise_prev, a_target_prev, dt, a_min=A_CRUISE_MIN, *, reset_baic=False):
   target_accel = np.clip(v_cruise - v_ego, a_min, ACCEL_MAX)
   if reset_baic:
@@ -61,11 +104,12 @@ def get_cruise_accel(v_cruise, v_ego, a_cruise_prev, a_target_prev, dt, a_min=A_
 class LongitudinalPlanner(LongitudinalPlannerSP):
   def __init__(self, CP, CP_SP, init_v=0.0, init_a=0.0, dt=DT_MDL):
     self.CP = CP
-    self.mpc = LongitudinalMpc(dt=dt)
+    self.is_baic = CP.brand == "baic"
+    self.mpc = LongitudinalMpc(dt=dt, baic=self.is_baic)
     LongitudinalPlannerSP.__init__(self, self.CP, CP_SP, self.mpc)
     self.fcw = False
     self.dt = dt
-    self.accel_boost = AccelBoost()
+    self.accel_boost = BaicAccelBoost() if self.is_baic else AccelBoost()
     self.baic_cruise_recovery = BaicCruiseRecovery()
     self.baic_following_recovery = BaicFollowingRecovery()
     self.baic_lead_transition = BaicLeadTransition()
@@ -80,6 +124,9 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.baic_standstill_release = BaicStandstillRelease()
     self.stop_hold = StopHold()
     self.baic_camera_stop = BaicCameraStop()
+    self.baic_projection_hold_until_ns = 0
+    self.baic_curve_preview_time = 0.
+    self.baic_curve_preview_request = 0.
     self.curve_speed = CurveSpeed(dt)
 
     self.v_desired_filter = FirstOrderFilter(init_v, 2.0, self.dt)
@@ -106,7 +153,8 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     a_cruise_min = A_CRUISE_MIN
     if sm['controlsState'].forceDecel:
       v_cruise = 0.0
-      a_cruise_min = A_FORCE_DECEL_MIN
+      if not self.is_baic:
+        a_cruise_min = A_FORCE_DECEL_MIN
 
     long_control_off = sm['controlsState'].longControlState == LongCtrlState.off
 
@@ -120,7 +168,8 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       self.v_desired_filter.x = v_ego
       self.output_a_target = np.clip(sm['carState'].aEgo, ACCEL_MIN, ACCEL_MAX)
       self.a_cruise = self.output_a_target
-      self.accel_boost.reset()
+      if not self.is_baic:
+        self.accel_boost.reset()
       self.curve_speed.reset()
 
     # Prevent divergence, smooth in current v_ego
@@ -136,7 +185,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.mpc.set_weights(prev_accel_constraint, personality=personality)
     if self.CP.openpilotLongitudinalControl:
       self.mpc.set_cur_state(self.v_desired_filter.x, self.output_a_target)
-      mpc_model = sm['modelV2'] if sm.valid['modelV2'] and sm.alive['modelV2'] else None
+      mpc_model = sm['modelV2'] if not self.is_baic and sm.valid['modelV2'] and sm.alive['modelV2'] else None
       self.mpc.update(mpc_model, sm['radarState'], personality=personality)
     else:
       self.mpc.set_cur_state(v_ego, sm['carState'].aEgo)
@@ -162,11 +211,10 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     output_a_target_e2e = sm['modelV2'].action.desiredAcceleration + curve_offset
     output_should_stop_e2e = sm['modelV2'].action.shouldStop
 
-    baic = self.CP.brand == "baic"
-    cruise_ego = v_ego if baic else self.v_desired_filter.x
-    cruise_anchor = self.a_cruise if baic else prev_output_a_target
+    cruise_ego = v_ego if self.is_baic else self.v_desired_filter.x
+    cruise_anchor = self.a_cruise if self.is_baic else prev_output_a_target
     self.a_cruise = get_cruise_accel(v_cruise, cruise_ego, self.a_cruise, cruise_anchor, self.dt, a_cruise_min,
-                                     reset_baic=baic and long_control_off and self.CP.openpilotLongitudinalControl)
+                                     reset_baic=self.is_baic and long_control_off and self.CP.openpilotLongitudinalControl)
     cruise_should_stop = should_stop(v_ego, self.a_cruise)
 
     baseline_candidates = [(output_a_target_mpc, self.mpc.source, output_should_stop_mpc),
@@ -177,7 +225,10 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     model_action_valid = sm.valid['modelV2'] and sm.alive['modelV2']
     use_e2e = e2e_authority_enabled(self.CP.openpilotLongitudinalControl, model_action_valid)
     if use_e2e:
-      output_a_target_e2e = self.accel_boost.update(sm, output_a_target_e2e, curve_offset)
+      if self.is_baic:
+        output_a_target_e2e = self.accel_boost.update(sm, output_a_target_e2e, output_a_target_mpc, self.a_cruise)
+      else:
+        output_a_target_e2e = self.accel_boost.update(sm, output_a_target_e2e, curve_offset)
 
     if self.CP.brand == "baic":
       car_state = sm['carState']
@@ -263,7 +314,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
                          15.0 / 3.6 <= v_ego <= 100.0 / 3.6 and follow_lead.present and
                          (not other_lead.present or other_lead.dRel >= follow_lead.dRel - 2.0))
       if follow_recovery:
-        following_gap = STOP_DISTANCE + v_ego * get_T_FOLLOW(sm['selfdriveState'].personality)
+        following_gap = STOP_DISTANCE + v_ego * get_T_FOLLOW(sm['selfdriveState'].personality, baic=True)
         output_a_target_e2e = self.baic_following_recovery.update(
           output_a_target_e2e, lead=follow_lead, radar_ns=radar_state.mdMonoTime,
           following_gap=following_gap, speed_error=speed_error, max_age_ns=VISION_FOLLOW_MAX_GAP_NS, v_ego=v_ego, model=model,
@@ -305,6 +356,23 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     )
     if curve_accel is not None and curve_accel < output_a_target:
       output_a_target = curve_accel
+
+    if self.CP.brand == "baic":
+      if (baic_long_active and model_action_valid and sm['carControl'].latActive and self.scc.vision.enabled and
+          not car_state.leftBlinker and not car_state.rightBlinker and str(model.meta.laneChangeState) == "off"):
+        preview = baic_curve_preview_accel(model, v_ego)
+        vision_curve = self.scc.vision
+        if (vision_curve.is_active and
+            baic_curve_steering_shortfall(sm['carControl'], v_ego, vision_curve.max_pred_lat_acc)):
+          preview = min(preview, -BAIC_CURVE_PREVIEW_MAX_DECEL)
+        self.baic_curve_preview_time = (min(self.baic_curve_preview_time + self.dt, BAIC_CURVE_PREVIEW_CONFIRM_S)
+                                        if preview < -.12 else 0.)
+        target = preview if self.baic_curve_preview_time >= BAIC_CURVE_PREVIEW_CONFIRM_S else 0.
+        delta = BAIC_CURVE_PREVIEW_JERK * self.dt
+        self.baic_curve_preview_request += float(np.clip(target - self.baic_curve_preview_request, -delta, delta))
+      else:
+        self.baic_curve_preview_time = 0.
+        self.baic_curve_preview_request = 0.
 
     lead = sm['radarState'].leadOne
     confirmed_lead = (not long_control_off and sm.valid['radarState'] and sm.alive['radarState'] and
@@ -396,13 +464,26 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       if hold and not self.output_should_stop:
         self.output_should_stop = True
         output_a_target = min(output_a_target, 0.0)
+      model_ns = sm.logMonoTime['modelV2']
+      if not baic_long_active:
+        self.baic_projection_hold_until_ns = 0
+      elif lead_fresh and any(target.present and target.baicProjectionLimited for target in (lead, secondary)):
+        self.baic_projection_hold_until_ns = model_ns + 500_000_000
       if transition_hold:
         output_a_target = min(output_a_target, 0.0)
+      if model_ns < self.baic_projection_hold_until_ns:
+        # Retain light braking during validation. Any stronger request from
+        # another lead, stopping, or curve control still takes priority.
+        output_a_target = min(output_a_target, -0.35)
     self.output_a_target = np.clip(output_a_target, ACCEL_MIN, ACCEL_MAX)
 
     self.v_desired_filter.x = self.v_desired_filter.x + self.dt * (self.output_a_target + a_prev) / 2.0
     if self.CP.brand == "baic":
       limited = self.baic_radar_handoff.limit_accel(self.output_a_target, self.dt, active=handoff_valid)
+      # Apply the curve cap at the command boundary. The next planner cycle
+      # and radar transition keep the same state they would have without it.
+      if self.baic_curve_preview_request < -.01:
+        limited = min(limited, self.baic_curve_preview_request)
       if limited < self.output_a_target:
         self.unconstrained_target = self.output_a_target
         self.output_a_target = limited
