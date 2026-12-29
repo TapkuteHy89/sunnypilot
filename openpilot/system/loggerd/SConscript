@@ -1,10 +1,10 @@
-Import('env', 'arch', 'messaging', 'common', 'visionipc', 'ffmpeg_libs')
+Import('env', 'arch', 'messaging', 'common', 'visionipc', 'ffmpeg_libs', 'MI8_HARDWARE')
 
 libs = [common, messaging, visionipc] + ffmpeg_libs + ['pthread', 'm', 'zstd']
 frameworks = []
 
 src = ['logger.cc', 'zstd_writer.cc', 'video_writer.cc', 'encoder/encoder.cc', 'encoder/jpeg_encoder.cc']
-if arch == "comma_arm64":
+if arch == "comma_arm64" and not MI8_HARDWARE:
   src += ['clip_encoder.cc', 'encoder/v4l_encoder.cc', 'encoder/v4l_decoder.cc']
 else:
   src += ['encoder/ffmpeg_encoder.cc']
@@ -15,5 +15,10 @@ logger_lib = env.Library('logger', src)
 libs.insert(0, logger_lib)
 
 env.Program('loggerd', ['loggerd.cc'], LIBS=libs, FRAMEWORKS=frameworks)
-env.Program('encoderd', ['encoderd.cc'], LIBS=libs, FRAMEWORKS=frameworks)
+encoder_env = env
+if MI8_HARDWARE:
+  encoder_env = env.Clone()
+  for flags in ('CCFLAGS', 'CXXFLAGS'):
+    encoder_env[flags] = [flag for flag in env[flags] if flag != '-D__COMMA_HARDWARE__']
+encoder_env.Program('encoderd', ['encoderd.cc'], LIBS=libs, FRAMEWORKS=frameworks)
 env.Program('bootlog.cc', LIBS=libs, FRAMEWORKS=frameworks)
