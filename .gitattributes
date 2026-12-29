@@ -15,3 +15,19 @@ openpilot/sunnypilot/modeld_v2/models/*.pkl filter=lfs diff=lfs merge=lfs -text
 
 openpilot/selfdrive/car/tests/test_models_segs.txt filter=lfs diff=lfs merge=lfs -text
 openpilot/common/hardware/comma/updater filter=lfs diff=lfs merge=lfs -text
+
+# Mi 8 and Carrot assets are stored in this fork's Git tree.
+docs/assets/comma-logo.png -filter -diff -merge -text
+openpilot/selfdrive/assets/fonts/KaiGenGothicKR-Bold.ttf -filter -diff -merge -text
+openpilot/selfdrive/assets/images/lane_change_l.png -filter -diff -merge -text
+openpilot/selfdrive/assets/images/lane_change_r.png -filter -diff -merge -text
+openpilot/selfdrive/assets/images/speed_bg.png -filter -diff -merge -text
+openpilot/selfdrive/assets/images/traffic_green.png -filter -diff -merge -text
+openpilot/selfdrive/assets/images/traffic_red.png -filter -diff -merge -text
+openpilot/selfdrive/assets/images/turn_l.png -filter -diff -merge -text
+openpilot/selfdrive/assets/images/turn_r.png -filter -diff -merge -text
+openpilot/selfdrive/assets/images/turn_u.png -filter -diff -merge -text
+openpilot/selfdrive/assets/img_chffr_wheel.png -filter -diff -merge -text
+openpilot/selfdrive/carrot/web/assets/img_chffr_wheel.png -filter -diff -merge -text
+openpilot/selfdrive/carrot/web/assets/speed_bg.png -filter -diff -merge -text
+openpilot/sunnypilot/modeld_v2/models/driving_warp_2104x1560_tinygrad.pkl -filter -diff -merge -text
