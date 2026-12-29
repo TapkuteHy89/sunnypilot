@@ -2182,7 +2182,7 @@ bool SpectraCamera::syncFirstFrame(int camera_id, uint64_t request_id, uint64_t 
   const uint64_t tolerance_ns = 200000ULL;           // 0.2ms
   bool settled = false;
   if (auto prev = camera_sync_data.find(camera_id); prev != camera_sync_data.end() &&
-      ife_frame_id == prev->second.frame_id_offset && timestamp > prev->second.timestamp) {
+      raw_id == prev->second.frame_id_offset && timestamp > prev->second.timestamp) {
     uint64_t dt = timestamp - prev->second.timestamp;
     settled = (dt > period_ns ? dt - period_ns : period_ns - dt) <= tolerance_ns;
   }
@@ -2211,7 +2211,7 @@ bool SpectraCamera::syncFirstFrame(int camera_id, uint64_t request_id, uint64_t 
   // - non-staggered cameras should be within 0.2ms of each other
   // - staggered cameras should be within 0.2ms of a 25ms offset from non-staggered cameras
   const uint64_t half_period_ns = period_ns / 2;  // 25ms
-  bool all_cams_synced = true;
+  bool all_cams_synced = settled;
   for (const auto &[cam, sync_data] : camera_sync_data) {
     if (cam == camera_id || cam > 1) continue;
     if (!sync_data.settled) {
