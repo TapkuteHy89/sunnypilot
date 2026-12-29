@@ -7,7 +7,7 @@ import numpy as np
 from examples.openpilot.compile_warp import NV12Frame, make_frame_prepare, parse_size
 from examples.openpilot.helpers import allocate_inputs, make_retargetable
 from tinygrad import Device, Tensor, TinyJit
-from tinygrad.engine.realize import lower_and_compile
+from tinygrad.codegen.compile import lower_and_compile
 
 from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
 
