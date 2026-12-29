@@ -14,7 +14,8 @@ from typing import NoReturn
 from openpilot.cereal import log
 from opendbc.car.structs import car
 import openpilot.cereal.messaging as messaging
-from openpilot.common.hardware import HARDWARE
+from openpilot.common.hardware import COMMA_HARDWARE, HARDWARE
+from openpilot.common.hardware.comma.hardware import is_mi8_hardware
 from openpilot.common.constants import CV
 from openpilot.common.params import Params
 from openpilot.common.realtime import config_realtime_process
@@ -45,6 +46,7 @@ else:
   PITCH_LIMITS = np.array([-0.09074112085129739, 0.17])
 YAW_LIMITS = np.array([-0.06912048084718224, 0.06912048084718235])
 DEBUG = os.getenv("DEBUG") is not None
+MI8_CAMERA_RETRY_TIMEOUT_MS = 75  # One 20 Hz odometry period plus delivery jitter.
 
 
 def is_calibration_valid(rpy: np.ndarray) -> bool:
@@ -259,6 +261,22 @@ class Calibrator:
     pm.send('extrinsicsCalibration', self.get_msg(valid))
 
 
+class CalibrationPublishSchedule:
+  def __init__(self):
+    self.previous_sample_valid = False
+    self.retry_pending = False
+
+  def update(self, publish_due: bool, inputs_valid: bool, camera_updated: bool, retryable: bool) -> bool | None:
+    # Defer one scheduled publication after an isolated invalid Mi 8 sample.
+    # A second bad sample or poll timeout publishes the failed check immediately.
+    defer = publish_due and retryable and self.previous_sample_valid and not self.retry_pending
+    publish = (publish_due or self.retry_pending) and not defer
+    valid = inputs_valid and (not self.retry_pending or camera_updated)
+    self.previous_sample_valid = inputs_valid and camera_updated
+    self.retry_pending = defer
+    return valid if publish else None
+
+
 def main() -> NoReturn:
   config_realtime_process([0, 1, 2, 3], 5)
 
@@ -270,12 +288,17 @@ def main() -> NoReturn:
 
   calibrator = Calibrator(param_put=True)
   calibrator.not_car = CP.notCar
+  mi8 = COMMA_HARDWARE and is_mi8_hardware()
+  publish_schedule = CalibrationPublishSchedule()
 
   while 1:
-    timeout = 0 if sm.frame == -1 else 100
+    retry_pending = publish_schedule.retry_pending
+    timeout = MI8_CAMERA_RETRY_TIMEOUT_MS if retry_pending else (0 if sm.frame == -1 else 100)
     sm.update(timeout)
 
-    if sm.updated['cameraOdometry']:
+    camera_updated = sm.updated['cameraOdometry']
+    inputs_valid = sm.all_checks()
+    if camera_updated and (not mi8 or inputs_valid):
       calibrator.handle_v_ego(sm['carState'].vEgo)
       new_rpy = calibrator.handle_cam_odom(sm['cameraOdometry'].trans,
                                            sm['cameraOdometry'].rot,
@@ -287,9 +310,16 @@ def main() -> NoReturn:
       if DEBUG and new_rpy is not None:
         print('got new rpy', new_rpy)
 
-    # 4Hz driven by cameraOdometry
-    if sm.frame % 5 == 0:
-      calibrator.send_data(pm, sm.all_checks())
+    # Keep the 4 Hz cadence. On Mi 8, wait for a fresh sample once if a
+    # dropped frame landed on a publish tick with established calibration.
+    retryable = (mi8 and camera_updated and not sm.valid['cameraOdometry'] and
+                 calibrator.cal_status == log.ExtrinsicsCalibration.Status.calibrated and
+                 sm.all_valid(['carState']) and sm.all_alive() and sm.all_freq_ok())
+    valid = publish_schedule.update(sm.frame % 5 == 0, inputs_valid, camera_updated, retryable)
+    if valid is not None:
+      calibrator.send_data(pm, valid)
+      if retry_pending:
+        cloudlog.event("calibrationd_camera_odometry_retry", recovered=valid, error=not valid)
 
 
 if __name__ == "__main__":

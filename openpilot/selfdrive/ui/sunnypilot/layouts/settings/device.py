@@ -115,6 +115,8 @@ class DeviceLayoutSP(DeviceLayout):
       LineSeparator(),
       self._pair_device_btn,
       LineSeparator(),
+      self._road_camera_alignment_btn,
+      LineSeparator(),
       self._reset_calib_btn,
       LineSeparator(),
       button_item_sp(lambda: tr("Change Language"), lambda: tr("CHANGE"), callback=self._show_language_dialog),

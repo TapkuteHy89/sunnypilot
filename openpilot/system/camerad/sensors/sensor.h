@@ -14,6 +14,7 @@
 #include "system/camerad/sensors/os04c10_registers.h"
 #include "system/camerad/sensors/imx363_registers.h"
 #include "system/camerad/sensors/s5k3m3_registers.h"
+#include "system/camerad/sensors/s5k3t1_registers.h"
 
 #define ANALOG_GAIN_MAX_CNT 55
 
@@ -65,8 +66,13 @@ public:
   uint32_t bits_per_pixel;
   uint32_t bayer_pattern;
   uint32_t mipi_format;
+  uint32_t ife_raw_output_format = CAM_FORMAT_BASE;
   uint32_t mclk_frequency;
   uint32_t frame_data_type;
+
+  uint32_t getRawOutputFormat() const {
+    return ife_raw_output_format == CAM_FORMAT_BASE ? mipi_format : ife_raw_output_format;
+  }
 
   uint32_t readout_time_ns;  // used to recover EOF from SOF
 
@@ -125,6 +131,14 @@ public:
 class S5K3M3 : public SensorInfo {
 public:
   S5K3M3();
+  std::vector<i2c_random_wr_payload> getExposureRegisters(int exposure_time, int new_exp_g, bool dc_gain_enabled) const override;
+  float getExposureScore(float desired_ev, int exp_t, int exp_g_idx, float exp_gain, int gain_idx) const override;
+  int getSlaveAddress(int port) const override;
+};
+
+class S5K3T1 : public SensorInfo {
+public:
+  S5K3T1();
   std::vector<i2c_random_wr_payload> getExposureRegisters(int exposure_time, int new_exp_g, bool dc_gain_enabled) const override;
   float getExposureScore(float desired_ev, int exp_t, int exp_g_idx, float exp_gain, int gain_idx) const override;
   int getSlaveAddress(int port) const override;

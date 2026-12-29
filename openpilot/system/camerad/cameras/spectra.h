@@ -13,6 +13,7 @@
 #include "common/swaglog.h"
 #include "system/camerad/cameras/hw.h"
 #include "system/camerad/cameras/camera_common.h"
+#include "system/camerad/cameras/camera_fence_wait.h"
 #include "system/camerad/sensors/sensor.h"
 
 #define MAX_IFE_BUFS 20
@@ -163,6 +164,12 @@ public:
 
   void camera_open(VisionIpcServer *v);
   bool handle_camera_event(const cam_req_mgr_message *event_data);
+  void start_async_frame(const cam_req_mgr_message &event, uint64_t token);
+  bool handle_fence_event(uint64_t token, int32_t fence, bool success);
+  void expire_async_frame(uint64_t now);
+  std::optional<uint64_t> async_frame_deadline() const {
+    return pending_frame ? std::optional<uint64_t>(pending_frame->fences.deadline) : std::nullopt;
+  }
   void camera_close();
   void camera_map_bufs();
   void config_bps(int idx, int request_id);
@@ -253,6 +260,14 @@ public:
   SpectraMaster *m;
 
 private:
+  struct PendingFrame {
+    cam_req_mgr_message event;
+    uint64_t received_ns;
+    CameraFenceWait fences;
+  };
+  std::optional<PendingFrame> pending_frame;
+  bool begin_frame(const cam_req_mgr_message &event);
+  bool finish_frame(const cam_req_mgr_message &event, uint64_t received_ns, bool ready);
   void clearAndRequeue(uint64_t from_request_id);
   bool validateEvent(uint64_t request_id, uint64_t frame_id_raw);
   bool waitForFrameReady(uint64_t request_id);

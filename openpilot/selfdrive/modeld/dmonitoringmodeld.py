@@ -14,9 +14,11 @@ from msgq.visionipc import VisionIpcClient, VisionBuf
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.realtime import config_realtime_process
 from openpilot.common.transformations.model import dmonitoringmodel_intrinsics
-from openpilot.common.transformations.camera import _ar_ox_fisheye, _os_fisheye
+from openpilot.common.transformations.camera import _ar_ox_fisheye, _mi8_cabin, _os_fisheye
 from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
 from openpilot.selfdrive.modeld.parse_model_outputs import sigmoid, safe_exp
+from openpilot.selfdrive.modeld.mi8_dms import (should_pre_publish_mi8_dms_frame, should_publish_mi8_dms_frame,
+                                               should_run_mi8_dms_frame, update_mi8_luma_gain)
 
 SEND_RAW_PRED = os.getenv('SEND_RAW_PRED')
 MODEL_PKL_PATH = MODELS_DIR / 'dmonitoring_model_tinygrad.pkl'
@@ -36,7 +38,10 @@ class ModelState:
       'calib': np.zeros(self.input_shapes['calib'], dtype=np.float32),
     }
 
+    self.is_mi8 = (cam_w, cam_h) == _mi8_cabin.size
     self.warp_inputs_np = {'transform': np.zeros((3,3), dtype=np.float32)}
+    if self.is_mi8:
+      self.warp_inputs_np['luma_gain'] = np.ones((1,), dtype=np.float32)
     self.warp_inputs = {k: Tensor(v, device='NPY') for k,v in self.warp_inputs_np.items()}
     self.frame_buf_params = get_nv12_info(cam_w, cam_h)
     self.tensor_inputs = {k: Tensor(v, device=self.DEV).realize() for k,v in self.numpy_inputs.items()}
@@ -45,9 +50,12 @@ class ModelState:
     self.model_run = jits['run']
     self.outputs = {name: Tensor(np.zeros(shape, dtype=dtype), device=device).realize() for name, (shape, dtype, device) in jits['output_specs'].items()}
     with open(MODELS_DIR / f'dm_warp_{cam_w}x{cam_h}_tinygrad.pkl', "rb") as f:
-      self.image_warp = pickle.load(f)['run']
+      warp_artifact = pickle.load(f)
+    if self.is_mi8 and 'luma_gain' not in warp_artifact['input_specs']:
+      raise RuntimeError("Mi 8 DMS warp is missing its fused luma-gain input")
+    self.image_warp = warp_artifact['run']
 
-  def run(self, buf: VisionBuf, calib: np.ndarray, transform: np.ndarray) -> tuple[np.ndarray, float]:
+  def run(self, buf: VisionBuf, calib: np.ndarray, transform: np.ndarray, luma_gain: float = 1.0) -> tuple[np.ndarray, float]:
     self.numpy_inputs['calib'][0,:] = calib
 
     t1 = time.perf_counter()
@@ -59,7 +67,11 @@ class ModelState:
       self._blob_cache[ptr] = Tensor.from_blob(ptr, (self.frame_buf_params[3],), dtype='uint8', device=self.DEV)
 
     self.warp_inputs_np['transform'][:] = transform[:]
-    self.tensor_inputs['input_img'] = self.image_warp(input_frame=self._blob_cache[ptr], M_inv=self.warp_inputs['transform'])
+    warp_args = {'input_frame': self._blob_cache[ptr], 'M_inv': self.warp_inputs['transform']}
+    if self.is_mi8:
+      self.warp_inputs_np['luma_gain'][0] = luma_gain
+      warp_args['luma_gain'] = self.warp_inputs['luma_gain']
+    self.tensor_inputs['input_img'] = self.image_warp(**warp_args)
 
     self.model_run(output_buffers=self.outputs, **self.tensor_inputs)
     output = self.outputs['outputs'].numpy().astype(np.float32).reshape(-1)
@@ -121,11 +133,15 @@ def main():
   model = ModelState(vipc_client.width, vipc_client.height)
   cloudlog.warning("models loaded, dmonitoringmodeld starting")
 
-  sm = SubMaster(["extrinsicsCalibration"])
+  sm = SubMaster(["extrinsicsCalibration", "cabinCameraState"])
   pm = PubMaster(["driverStateV2"])
 
   calib = np.zeros(model.numpy_inputs['calib'].size, dtype=np.float32)
   model_transform = None
+  luma_gain = 1.0
+  last_model_output = None
+  pending_model_execution_time = None
+  pending_gpu_execution_time = None
 
   while True:
     buf = vipc_client.recv()
@@ -133,22 +149,66 @@ def main():
       continue
 
     if model_transform is None:
-      cam = _os_fisheye if buf.width == _os_fisheye.width else _ar_ox_fisheye
+      if (buf.width, buf.height) == _mi8_cabin.size:
+        cam = _mi8_cabin
+      else:
+        cam = _os_fisheye if buf.width == _os_fisheye.width else _ar_ox_fisheye
       model_transform = np.linalg.inv(np.dot(dmonitoringmodel_intrinsics, np.linalg.inv(cam.intrinsics))).astype(np.float32)
 
     sm.update(0)
     if sm.updated["extrinsicsCalibration"]:
       calib[:] = np.array(sm["extrinsicsCalibration"].rpyCalib)
+    if model.is_mi8:
+      if sm.alive["cabinCameraState"] and sm.valid["cabinCameraState"]:
+        camera_state = sm["cabinCameraState"]
+        luma_gain = update_mi8_luma_gain(luma_gain, camera_state.exposureValPercent,
+                                         camera_state.measuredGreyFraction, camera_state.targetGreyFraction)
+      else:
+        luma_gain = update_mi8_luma_gain(luma_gain, 0.0, 0.0, 0.0)
 
-    t1 = time.perf_counter()
-    model_output, gpu_execution_time = model.run(buf, calib, model_transform)
-    t2 = time.perf_counter()
-    raw_pred = model_output.tobytes() if SEND_RAW_PRED else b''
-    model_output = slice_outputs(model_output, model.output_slices)
-    model_output = parse_model_output(model_output)
-    model_output['raw_pred'] = raw_pred
-    msg = get_driverstate_packet(model_output, vipc_client.frame_id, vipc_client.timestamp_sof, t2 - t1, gpu_execution_time)
+    run_model = not model.is_mi8 or should_run_mi8_dms_frame(vipc_client.frame_id)
+    pre_published = model.is_mi8 and should_pre_publish_mi8_dms_frame(vipc_client.frame_id, last_model_output is not None)
+    if pre_published:
+      # Keep the 20 Hz policy cadence independent of synchronous GPU latency.
+      msg = get_driverstate_packet(last_model_output, vipc_client.frame_id, vipc_client.timestamp_sof, 0.0, 0.0)
+      pm.send("driverStateV2", msg)
+
+    if run_model:
+      t1 = time.perf_counter()
+      model_output, gpu_execution_time = model.run(buf, calib, model_transform, luma_gain)
+      t2 = time.perf_counter()
+      raw_pred = model_output.tobytes() if SEND_RAW_PRED else b''
+      model_output = slice_outputs(model_output, model.output_slices)
+      model_output = parse_model_output(model_output)
+      model_output['raw_pred'] = raw_pred
+      last_model_output = model_output
+      model_execution_time = t2 - t1
+      if pre_published:
+        pending_model_execution_time = model_execution_time
+        pending_gpu_execution_time = gpu_execution_time
+        if vipc_client.frame_id % 600 == 0:
+          cloudlog.info(f"Mi 8 DMS fused low-light gain {luma_gain:.2f} at frame {vipc_client.frame_id}")
+        continue
+    else:
+      if last_model_output is None:
+        continue
+      model_output = last_model_output
+      if model.is_mi8 and pending_model_execution_time is not None:
+        model_execution_time = pending_model_execution_time
+        gpu_execution_time = pending_gpu_execution_time
+        pending_model_execution_time = None
+        pending_gpu_execution_time = None
+      else:
+        model_execution_time = 0.0
+        gpu_execution_time = 0.0
+
+    if model.is_mi8 and not should_publish_mi8_dms_frame(vipc_client.frame_id):
+      continue
+
+    msg = get_driverstate_packet(model_output, vipc_client.frame_id, vipc_client.timestamp_sof, model_execution_time, gpu_execution_time)
     pm.send("driverStateV2", msg)
+    if model.is_mi8 and vipc_client.frame_id % 600 == 0:
+      cloudlog.info(f"Mi 8 DMS fused low-light gain {luma_gain:.2f} at frame {vipc_client.frame_id}")
 
 
 if __name__ == "__main__":

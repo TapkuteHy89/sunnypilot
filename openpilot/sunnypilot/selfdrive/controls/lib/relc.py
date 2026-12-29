@@ -7,8 +7,8 @@ See the LICENSE.md file in the root directory for more details.
 import numpy as np
 
 from openpilot.common.constants import CV
+from openpilot.common.params import Params, UnknownKeyName
 from openpilot.common.realtime import DT_MDL
-from openpilot.common.params import Params
 
 NEARSIDE_PROB = 0.2
 EDGE_PROB = 0.35
@@ -22,7 +22,7 @@ EDGE_CLEARANCE = 3.7
 class RoadEdgeLaneChangeController:
   def __init__(self):
     self.params = Params()
-    self.enabled = self.params.get_bool("RoadEdgeLaneChangeEnabled")
+    self.enabled = self._read_enabled()
     self.param_read_counter = 0
     self.left_edge_detected = False
     self.right_edge_detected = False
@@ -31,8 +31,17 @@ class RoadEdgeLaneChangeController:
     self.left_clear_timer = 0.0
     self.right_clear_timer = 0.0
 
+  def _read_enabled(self) -> bool:
+    try:
+      return self.params.get_bool("RoadEdgeLaneChangeEnabled")
+    except UnknownKeyName:
+      # The Mi 8 can temporarily run newer Python sources with an older
+      # compiled Params key table. Optional road-edge blocking must then fail
+      # disabled instead of crashing modeld.
+      return False
+
   def read_params(self) -> None:
-    self.enabled = self.params.get_bool("RoadEdgeLaneChangeEnabled")
+    self.enabled = self._read_enabled()
 
   def update_params(self) -> None:
     if self.param_read_counter % 50 == 0:
@@ -54,6 +63,10 @@ class RoadEdgeLaneChangeController:
       self.reset()
       return
 
+    if len(road_edge_stds) < 2 or len(lane_line_probs) < 4:
+      self.reset()
+      return
+
     left_edge_prob = np.clip(1.0 - road_edge_stds[0], 0.0, 1.0)
     right_edge_prob = np.clip(1.0 - road_edge_stds[1], 0.0, 1.0)
     left_lane_prob = lane_line_probs[0]
@@ -63,8 +76,9 @@ class RoadEdgeLaneChangeController:
       left_clearance = abs(road_edges[0].y[0]) - VEHICLE_EDGE_MARGIN
       right_clearance = abs(road_edges[1].y[0]) - VEHICLE_EDGE_MARGIN
     else:
-      left_clearance = 0.0
-      right_clearance = 0.0
+      # Missing geometry is not positive evidence of a close road edge.
+      left_clearance = float("inf")
+      right_clearance = float("inf")
 
     left_cond = left_edge_prob > EDGE_PROB and left_lane_prob < NEARSIDE_PROB and left_clearance < EDGE_CLEARANCE
     right_cond = right_edge_prob > EDGE_PROB and right_lane_prob < NEARSIDE_PROB and right_clearance < EDGE_CLEARANCE

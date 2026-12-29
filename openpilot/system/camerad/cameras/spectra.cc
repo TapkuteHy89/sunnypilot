@@ -22,6 +22,7 @@
 #include "system/camerad/cameras/nv12_info.h"
 #include "system/camerad/cameras/spectra.h"
 #include "system/camerad/cameras/bps_blobs.h"
+#include "system/camerad/cameras/bps_mi8_blobs.h"
 
 
 // ************** low level camera helpers ****************
@@ -299,15 +300,25 @@ void SpectraCamera::camera_open(VisionIpcServer *v) {
   uv_offset = stride * y_height;
 
   open = true;
+  if (cc.camera_num == 2) LOG("camera 2 S5K3T1 sensor configuration complete");
   configISP();
-  if (cc.output_type == ISP_BPS_PROCESSED) configICP();
+  if (cc.camera_num == 2) LOG("camera 2 S5K3T1 ISP configuration complete");
+  if (cc.output_type == ISP_BPS_PROCESSED) {
+    configICP();
+    if (cc.camera_num == 2) LOG("camera 2 S5K3T1 BPS configuration complete");
+  }
   configCSIPHY();
+  if (cc.camera_num == 2) LOG("camera 2 S5K3T1 CSIPHY configuration complete");
   linkDevices();
+  if (cc.camera_num == 2) LOG("camera 2 S5K3T1 device link complete");
 
   LOGD("camera init %d", cc.camera_num);
   buf.init(nullptr, nullptr, this, v, ife_buf_depth, cc.stream_type);  // 2026-08-30: ISP_IFE_PROCESSED path, no GPU demosaic needed
+  if (cc.camera_num == 2) LOG("camera 2 S5K3T1 VisionIPC buffers ready");
   camera_map_bufs();
+  if (cc.camera_num == 2) LOG("camera 2 S5K3T1 ISP/BPS buffers mapped");
   clearAndRequeue(1);
+  if (cc.camera_num == 2) LOG("camera 2 S5K3T1 request queue ready");
 }
 
 void SpectraCamera::sensors_start() {
@@ -404,8 +415,9 @@ int SpectraCamera::sensors_init() {
   auto power_settings = m->mem_mgr.alloc<struct cam_cmd_power>(buf_desc[1].size, (uint32_t*)&buf_desc[1].mem_handle);
 
   struct cam_cmd_power *power = power_settings.get();
-  if (cc.camera_num == 1) {
-    // Xiaomi's stock S5K3M3SN03 sequence, decoded from the vendor sensor bin:
+  if (cc.camera_num == 1 || cc.camera_num == 2) {
+    // Xiaomi's stock Samsung sequence, decoded from the S5K3M3SN03 and
+    // S5K3T1 vendor sensor bins:
     // VANA -> VIO -> VDIG, RESET high, then 24 MHz MCLK. Unlike IMX363 this
     // module has no CUSTOM_GPIO1 rail.
     power->count = 3;
@@ -430,13 +442,24 @@ int SpectraCamera::sensors_init() {
     // The vendor down sequence uses one common 1 ms delay after the group.
     power->count = 5;
     power->cmd_type = CAMERA_SENSOR_CMD_TYPE_PWR_DOWN;
-    power->power_settings[0].power_seq_type = 8;  // RESET low
-    power->power_settings[0].config_val_low = 0;
-    power->power_settings[1].power_seq_type = 2;  // VDIG
-    power->power_settings[2].power_seq_type = 3;  // VIO
-    power->power_settings[3].power_seq_type = 1;  // VANA
-    power->power_settings[4].power_seq_type = 0;  // MCLK off
-    power->power_settings[4].config_val_low = 0;
+    if (cc.camera_num == 2) {
+      // S5K3T1: MCLK -> RESET -> VDIG -> VIO -> VANA.
+      power->power_settings[0].power_seq_type = 0;  // MCLK off
+      power->power_settings[0].config_val_low = 0;
+      power->power_settings[1].power_seq_type = 8;  // RESET low
+      power->power_settings[1].config_val_low = 0;
+      power->power_settings[2].power_seq_type = 2;  // VDIG
+      power->power_settings[3].power_seq_type = 3;  // VIO
+      power->power_settings[4].power_seq_type = 1;  // VANA
+    } else {
+      power->power_settings[0].power_seq_type = 8;  // RESET low
+      power->power_settings[0].config_val_low = 0;
+      power->power_settings[1].power_seq_type = 2;  // VDIG
+      power->power_settings[2].power_seq_type = 3;  // VIO
+      power->power_settings[3].power_seq_type = 1;  // VANA
+      power->power_settings[4].power_seq_type = 0;  // MCLK off
+      power->power_settings[4].config_val_low = 0;
+    }
     power = power_set_wait(power, 1);
   } else {
   // power on
@@ -533,6 +556,7 @@ void SpectraCamera::config_bps(int idx, int request_id) {
     * BPS = Bayer Processing Segment
   */
 
+  const uint32_t raw_format = sensor->getRawOutputFormat();
   bool needs_downscale = sensor->out_scale > 1;
   int num_io_cfgs = needs_downscale ? 3 : 2;
   int num_patches = needs_downscale ? 14 : 12;
@@ -706,10 +730,10 @@ void SpectraCamera::config_bps(int idx, int request_id) {
       .plane_stride = sensor->frame_stride,
       .slice_height = sensor->frame_height + sensor->extra_height,
     };
-    io_cfg[0].format = sensor->mipi_format;
+    io_cfg[0].format = raw_format;
     io_cfg[0].color_space = CAM_COLOR_SPACE_BASE;
     io_cfg[0].color_pattern = 0x5;
-    io_cfg[0].bpp = (sensor->mipi_format == CAM_FORMAT_MIPI_RAW_10 ? 0xa : 0xc);
+    io_cfg[0].bpp = sensor->bits_per_pixel;
     io_cfg[0].resource_type = CAM_ICP_BPS_INPUT_IMAGE;
     io_cfg[0].fence = sync_objs_ife[idx];
     io_cfg[0].direction = CAM_BUF_INPUT;
@@ -817,6 +841,7 @@ void SpectraCamera::config_ife(int idx, int request_id, bool init) {
     Handles initial + per-frame IFE config.
     * IFE = Image Front End
   */
+  const uint32_t raw_format = sensor->getRawOutputFormat();
   int size = sizeof(struct cam_packet) + sizeof(struct cam_cmd_buf_desc)*2;
   size += sizeof(struct cam_patch_desc)*10;
   if (!init) {
@@ -898,8 +923,8 @@ void SpectraCamera::config_ife(int idx, int request_id, bool init) {
     tmp.type_1 |= (sizeof(cam_isp_clock_config) + sizeof(tmp.extra_rdi_hz)) << 8;
     static_assert((sizeof(cam_isp_clock_config) + sizeof(tmp.extra_rdi_hz)) == 0x38);
     tmp.clock = {
-      .usage_type = 1, // dual mode
-      .num_rdi = 4,
+      .usage_type = static_cast<uint32_t>(is_raw ? 0 : 1),
+      .num_rdi = static_cast<uint32_t>(is_raw ? 1 : 4),
       .left_pix_hz = 404000000,
       .right_pix_hz = 404000000,
       .rdi_hz[0] = 404000000,
@@ -909,8 +934,8 @@ void SpectraCamera::config_ife(int idx, int request_id, bool init) {
     tmp.type_2 |= (sizeof(cam_isp_bw_config) + sizeof(tmp.extra_rdi_vote)) << 8;
     static_assert((sizeof(cam_isp_bw_config) + sizeof(tmp.extra_rdi_vote)) == 0xe0);
     tmp.bw = {
-      .usage_type = 1, // dual mode
-      .num_rdi = 4,
+      .usage_type = static_cast<uint32_t>(is_raw ? 0 : 1),
+      .num_rdi = static_cast<uint32_t>(is_raw ? 1 : 4),
       .left_pix_vote = {
         .resource_id = 0,
         .cam_bw_bps = 450000000,
@@ -949,10 +974,10 @@ void SpectraCamera::config_ife(int idx, int request_id, bool init) {
         .plane_stride = sensor->frame_stride,
         .slice_height = sensor->frame_height + sensor->extra_height,
       };
-      io_cfg[0].format = sensor->mipi_format;
+      io_cfg[0].format = raw_format;
       io_cfg[0].color_space = CAM_COLOR_SPACE_BASE;
       io_cfg[0].color_pattern = 0x5;
-      io_cfg[0].bpp = (sensor->mipi_format == CAM_FORMAT_MIPI_RAW_10 ? 0xa : 0xc);
+      io_cfg[0].bpp = sensor->bits_per_pixel;
       io_cfg[0].resource_type = CAM_ISP_IFE_OUT_RES_RDI_0;
       io_cfg[0].fence = sync_objs_ife[idx];
       io_cfg[0].direction = CAM_BUF_OUTPUT;
@@ -1125,9 +1150,11 @@ bool SpectraCamera::openSensor() {
     return (sensors_init() == 0);
   };
 
-  SensorInfo *candidate = cc.camera_num == 1
-                            ? static_cast<SensorInfo *>(new S5K3M3)
-                            : static_cast<SensorInfo *>(new IMX363);
+  SensorInfo *candidate = nullptr;
+  if (cc.camera_num == 0) candidate = new IMX363;
+  else if (cc.camera_num == 1) candidate = new S5K3M3;
+  else if (cc.camera_num == 2) candidate = new S5K3T1;
+  else assert(false);
   if (!init_sensor_lambda(candidate)) {
     LOGE("** sensor %d FAILED bringup, disabling", cc.camera_num);
     enabled = false;
@@ -1149,8 +1176,26 @@ bool SpectraCamera::openSensor() {
   LOGD("acquire sensor dev");
 
   LOG("-- Configuring sensor");
-  if (cc.camera_num == 1 && sensor->init_reg_array.size() > 2) {
-    // The S5K3M3 vendor table requires 3 ms after software reset (0x6010).
+  if (cc.camera_num == 2 && sensor->init_reg_array.size() > 2) {
+    // S5K3T1 has 663 post-reset writes. The Qualcomm sensor driver stalls on
+    // one command buffer of that size, so preserve the vendor order while
+    // submitting bounded chunks after the mandatory reset delay.
+    sensors_i2c(sensor->init_reg_array.data(), 2, CAM_SENSOR_PACKET_OPCODE_SENSOR_CONFIG, sensor->data_word);
+    usleep(3000);
+    // Keep packets small on this downstream Xiaomi camera driver. Large
+    // packets completed through most of the table but left the final mode
+    // programming call outstanding. Sixteen writes preserves the exact
+    // vendor order while staying well below the driver's practical limit.
+    constexpr size_t max_i2c_writes_per_packet = 16;
+    for (size_t offset = 2; offset < sensor->init_reg_array.size() && enabled; offset += max_i2c_writes_per_packet) {
+      const size_t count = std::min(max_i2c_writes_per_packet, sensor->init_reg_array.size() - offset);
+      LOG("camera 2 S5K3T1 init chunk offset %zu count %zu", offset, count);
+      sensors_i2c(sensor->init_reg_array.data() + offset, count,
+                  CAM_SENSOR_PACKET_OPCODE_SENSOR_CONFIG, sensor->data_word);
+      LOG("camera 2 S5K3T1 init chunk complete offset %zu count %zu", offset, count);
+    }
+  } else if (cc.camera_num == 1 && sensor->init_reg_array.size() > 2) {
+    // The S5K3M3 vendor table also requires 3 ms after software reset.
     sensors_i2c(sensor->init_reg_array.data(), 2, CAM_SENSOR_PACKET_OPCODE_SENSOR_CONFIG, sensor->data_word);
     usleep(3000);
     sensors_i2c(sensor->init_reg_array.data() + 2, sensor->init_reg_array.size() - 2,
@@ -1159,6 +1204,9 @@ bool SpectraCamera::openSensor() {
     sensors_i2c(sensor->init_reg_array.data(), sensor->init_reg_array.size(),
                 CAM_SENSOR_PACKET_OPCODE_SENSOR_CONFIG, sensor->data_word);
   }
+
+  // The fixed-focus front camera has no actuator or OIS device.
+  if (cc.camera_num == 2) return true;
 
   // Both rear modules use movable lenses. Keep a separate calibration value for
   // each module because their actuators use different protocols and DAC ranges.
@@ -1455,7 +1503,19 @@ void SpectraCamera::configISP() {
     in_port_info.height = sensor->frame_height + sensor->extra_height;
 
     in_port_info.data[0].res_type = CAM_ISP_IFE_OUT_RES_RDI_0;
-    in_port_info.data[0].format = sensor->mipi_format;
+    in_port_info.data[0].format = sensor->getRawOutputFormat();
+    // Keep both full IFEs available for the two rear road cameras. The live
+    // Mi 8 device tree exposes CSID/VFE-lite as ISP index 2. Qualcomm's RDI
+    // ABI stores the ISP id in reserved[7:0]. Bit 8 requests frame mode on
+    // newer kernels; the live Mi 8 kernel instead selects frame mode from the
+    // PLAIN16_10 output format. Only S5K3T1 takes this path.
+    if (cc.camera_num == 2) in_port_info.data[0].reserved = 2U | (1U << 8);
+    // The IFE writes the sensor's full RAW frame. Acquiring RDI0 at the old
+    // half-size geometry while CSID emitted 2592x1940 overflowed VFE RDI0.
+    // Keep the raw and BPS FULL paths at the physical sensor dimensions; the
+    // DMS GPU warp performs the model-input resize.
+    in_port_info.data[0].width = sensor->frame_width;
+    in_port_info.data[0].height = sensor->frame_height + sensor->extra_height;
   }
 
   struct cam_isp_resource isp_resource = {
@@ -1519,11 +1579,48 @@ void SpectraCamera::configICP() {
 
   int cfg_handle;
 
+  // S5K3T1 is not part of cereal's legacy ImageSensor enum, so num() is
+  // UNKNOWN (0). bps_blobs.h deliberately leaves row 0 empty. Its IQ settings
+  // are sensor-independent, so reuse row 3 while supplying the Mi 8-specific
+  // striping output generated by the phone's own CamX Titan 170 library.
+  constexpr int mi8_cabin_bps_iq_profile = 3;
+  const int bps_profile = cc.camera_num == 2 ? mi8_cabin_bps_iq_profile : sensor->num();
+  auto put_u32 = [](void *base, size_t offset, uint32_t value) {
+    memcpy(static_cast<uint8_t *>(base) + offset, &value, sizeof(value));
+  };
+
   uint32_t cfg_size = sizeof(bps_cfg[0]) / sizeof(bps_cfg[0][0]);
   void *cfg = alloc_w_mmu_hdl(m->video0_fd, cfg_size, (uint32_t*)&cfg_handle, 0x1,
                               CAM_MEM_FLAG_HW_READ_WRITE | CAM_MEM_FLAG_UMD_ACCESS | CAM_MEM_FLAG_HW_SHARED_ACCESS,
                               m->icp_device_iommu);
-  memcpy(cfg, bps_cfg[sensor->num()], cfg_size);
+  memcpy(cfg, bps_cfg[bps_profile], cfg_size);
+  if (cc.camera_num == 2) {
+    // The OS04C10 profile describes a packed 12-bit BGGR input. CSID/VFE-lite
+    // writes S5K3T1 as unpacked, LSB-aligned Bayer10 (PLAIN16_10), so patch the
+    // firmware image descriptor as well as the geometry. These offsets were
+    // recovered by comparing the three generated BPS profiles with the HFI
+    // image_info/image_desc ABI in the device kernel headers.
+    constexpr uint32_t hfi_image_format_bayer_10 = 6;
+    constexpr uint32_t hfi_first_pixel_gr = 1;
+    put_u32(cfg, 0, hfi_image_format_bayer_10);
+    put_u32(cfg, 4, sensor->frame_width);
+    put_u32(cfg, 8, sensor->frame_height + sensor->extra_height);
+    put_u32(cfg, 12, hfi_first_pixel_gr);
+    put_u32(cfg, 52, sensor->frame_stride);
+    put_u32(cfg, 56, sensor->frame_height + sensor->extra_height);
+    uint32_t full_stride, full_y_height, full_uv_height, full_yuv_size;
+    std::tie(full_stride, full_y_height, full_uv_height, full_yuv_size) =
+      get_nv12_info(sensor->frame_width, sensor->frame_height);
+    put_u32(cfg, 88, sensor->frame_width);
+    put_u32(cfg, 92, sensor->frame_height);
+    put_u32(cfg, 136, full_stride);
+    put_u32(cfg, 140, full_y_height);
+    put_u32(cfg, 144, full_stride);
+    put_u32(cfg, 148, full_uv_height);
+    LOG("camera 2 S5K3T1 BPS FULL acquire blob: Bayer10 %ux%u stride %u -> NV12 stride %u scanlines %u/%u size %u",
+        sensor->frame_width, sensor->frame_height + sensor->extra_height,
+        sensor->frame_stride, full_stride, full_y_height, full_uv_height, full_yuv_size);
+  }
 
   struct cam_icp_acquire_dev_info icp_info = {
     .scratch_mem_size = 0x0,
@@ -1536,19 +1633,20 @@ void SpectraCamera::configICP() {
       .format = 0x9,  // RAW MIPI
       .width = sensor->frame_width,
       .height = sensor->frame_height,
-      .fps = 20,
+      .fps = 20U,
     },
     .out_res[0] = (struct cam_icp_res_info){
       .format = 0x3,  // YUV420NV12
       .width = buf.out_img_width,
       .height = buf.out_img_height,
-      .fps = 20,
+      .fps = 20U,
     },
   };
   auto h = device_acquire(m->icp_fd, session_handle, &icp_info);
   assert(h);
   icp_dev_handle = *h;
   LOGD("acquire icp dev");
+  if (cc.camera_num == 2) LOG("camera 2 S5K3T1 BPS device acquired");
 
   release(m->video0_fd, cfg_handle);
 
@@ -1558,15 +1656,25 @@ void SpectraCamera::configICP() {
   // BPSIQSettings struct
   uint32_t settings_size = sizeof(bps_settings[0]) / sizeof(bps_settings[0][0]);
   bps_iq.init(m, settings_size, 0x20, true, m->icp_device_iommu);
-  memcpy(bps_iq.ptr, bps_settings[sensor->num()], settings_size);
+  memcpy(bps_iq.ptr, bps_settings[bps_profile], settings_size);
 
   // for cdm register writes, just make it bigger than you need
   bps_cdm_program_array.init(m, 0x1000, 0x20, true, m->icp_device_iommu);
 
-  // striping lib output
-  uint32_t striping_size = sizeof(bps_striping_output[0]) / sizeof(bps_striping_output[0][0]);
+  // Striping-lib output. The 2592x1940 S5K3T1 topology has eight processing
+  // branches and is 3160 bytes; the legacy OS04C10 topology has only four and
+  // cannot be enlarged safely with a handful of geometry substitutions.
+  const bool mi8_cabin = cc.camera_num == 2;
+  uint32_t striping_size = mi8_cabin ? sizeof(mi8_s5k3t1_bps_striping)
+                                     : sizeof(bps_striping_output[0]);
   bps_striping.init(m, striping_size, 0x20, true, m->icp_device_iommu);
-  memcpy(bps_striping.ptr, bps_striping_output[sensor->num()], striping_size);
+  if (mi8_cabin) {
+    memcpy(bps_striping.ptr, mi8_s5k3t1_bps_striping, striping_size);
+    LOG("camera 2 S5K3T1 CamX BPS striping blob: %u bytes for %ux%u",
+        striping_size, buf.out_img_width, buf.out_img_height);
+  } else {
+    memcpy(bps_striping.ptr, bps_striping_output[bps_profile], striping_size);
+  }
 
   // used internally by the BPS, we just allocate it.
   // size comes from the BPSStripingLib
@@ -1603,6 +1711,7 @@ void SpectraCamera::configICP() {
   assert(sensor->gamma_lut_rgb.size() == 64);
   bps_gamma_lut.init(m, sensor->gamma_lut_rgb.size()*sizeof(uint32_t), 0x20, true, m->icp_device_iommu);
   memcpy(bps_gamma_lut.ptr, sensor->gamma_lut_rgb.data(), bps_gamma_lut.size);
+  if (cc.camera_num == 2) LOG("camera 2 S5K3T1 BPS buffers and LUTs ready");
 }
 
 void SpectraCamera::configCSIPHY() {
@@ -1762,13 +1871,15 @@ void SpectraCamera::camera_close() {
 }
 
 bool SpectraCamera::handle_camera_event(const cam_req_mgr_message *event_data) {
-  /*
-    Handles camera SOF event. Returns true if the frame is valid for publishing.
-  */
+  const uint64_t received_ns = nanos_since_boot();
+  return begin_frame(*event_data) &&
+         finish_frame(*event_data, received_ns, waitForFrameReady(event_data->u.frame_msg.request_id));
+}
 
-  uint64_t request_id = event_data->u.frame_msg.request_id;  // ID from the camera request manager
-  uint64_t frame_id_raw = event_data->u.frame_msg.frame_id;  // raw as opposed to our re-indexed frame ID
-  uint64_t timestamp = event_data->u.frame_msg.timestamp;    // timestamped in the kernel's SOF IRQ callback
+bool SpectraCamera::begin_frame(const cam_req_mgr_message &event) {
+  uint64_t request_id = event.u.frame_msg.request_id;  // ID from the camera request manager
+  uint64_t frame_id_raw = event.u.frame_msg.frame_id;  // raw as opposed to our re-indexed frame ID
+  uint64_t timestamp = event.u.frame_msg.timestamp;    // timestamped in the kernel's SOF IRQ callback
   //LOGD("handle cam %d ts %lu req id %lu frame id %lu", cc.camera_num, timestamp, request_id, frame_id_raw);
 
   // if there's a lag, some more frames could have already come in before
@@ -1792,19 +1903,79 @@ bool SpectraCamera::handle_camera_event(const cam_req_mgr_message *event_data) {
   }
   frame_id_raw_last = frame_id_raw;
   request_id_last = request_id;
+  return true;
+}
 
-  // Wait until frame's fully read out and processed
-  if (!waitForFrameReady(request_id)) {
+void SpectraCamera::start_async_frame(const cam_req_mgr_message &event, uint64_t token) {
+  assert(!pending_frame);
+  const uint64_t received_ns = nanos_since_boot();
+  if (!begin_frame(event)) return;
+  const int slot = event.u.frame_msg.request_id % ife_buf_depth;
+  const int32_t ife = sync_objs_ife[slot];
+  const int32_t bps = sync_objs_bps[slot];
+  assert(ife > 0);
+  pending_frame = PendingFrame{event, received_ns, {token, ife, bps, received_ns + CameraFenceWait::ife_timeout_ns}};
+
+  auto register_fence = [&](int32_t fence) {
+    cam_sync_userpayload_info payload = {
+      .sync_obj = fence,
+      .reserved = 0,
+      .payload = {static_cast<uint64_t>(cc.camera_num), token},
+    };
+    return do_sync_control(m->cam_sync_fd, CAM_SYNC_REGISTER_PAYLOAD, &payload, sizeof(payload)) == 0;
+  };
+  if (!register_fence(ife) || (bps && !register_fence(bps))) {
+    pending_frame.reset();
+    finish_frame(event, received_ns, false);
+  }
+}
+
+bool SpectraCamera::handle_fence_event(uint64_t token, int32_t fence, bool success) {
+  if (!pending_frame || !pending_frame->fences.acknowledge(token, fence, success, nanos_since_boot()) ||
+      !pending_frame->fences.complete()) return false;
+  auto frame = *pending_frame;
+  pending_frame.reset();
+  return finish_frame(frame.event, frame.received_ns, !frame.fences.failed);
+}
+
+void SpectraCamera::expire_async_frame(uint64_t now) {
+  if (!pending_frame || now < pending_frame->fences.deadline) return;
+  auto frame = *pending_frame;
+  pending_frame.reset();
+  LOGE("camera %d fence notification timed out for request %lu", cc.camera_num, frame.event.u.frame_msg.request_id);
+  finish_frame(frame.event, frame.received_ns, false);
+}
+
+bool SpectraCamera::finish_frame(const cam_req_mgr_message &event, uint64_t received_ns, bool ready) {
+  const uint64_t request_id = event.u.frame_msg.request_id;
+  const uint64_t frame_id_raw = event.u.frame_msg.frame_id;
+  const uint64_t timestamp = event.u.frame_msg.timestamp;
+  if (!ready) {
     // Reset queue on sync failure to prevent frame tearing
     LOGE("camera %d sync failure %ld %ld ", cc.camera_num, request_id, frame_id_raw);
     clearAndRequeue(request_id + 1);
     return false;
   }
 
+  const uint64_t ready_ns = nanos_since_boot();
   int buf_idx = request_id % ife_buf_depth;
   bool ret = processFrame(buf_idx, request_id, frame_id_raw, timestamp);
+  const uint64_t prepared_ns = nanos_since_boot();
   destroySyncObjectAt(buf_idx);
   enqueue_frame(request_id + ife_buf_depth);  // request next frame for this slot
+  const uint64_t requeued_ns = nanos_since_boot();
+  constexpr uint64_t slow_frame_ns = 100'000'000;
+  constexpr uint64_t timing_log_interval_ns = 1'000'000'000;
+  // The Mi 8 dispatcher runs these handlers serially for its three sensors.
+  static std::array<uint64_t, 3> last_slow_frame_log_ns = {};
+  if (timestamp <= received_ns && requeued_ns - timestamp >= slow_frame_ns &&
+      cc.camera_num >= 0 && static_cast<size_t>(cc.camera_num) < last_slow_frame_log_ns.size() &&
+      requeued_ns - last_slow_frame_log_ns[cc.camera_num] >= timing_log_interval_ns) {
+    last_slow_frame_log_ns[cc.camera_num] = requeued_ns;
+    LOGW("Mi 8 camera %d slow frame %lu (request %lu): queue %.1f ms, fences %.1f ms, prepare %.1f ms, requeue %.1f ms",
+         cc.camera_num, frame_id_raw, request_id, (received_ns - timestamp) / 1e6,
+         (ready_ns - received_ns) / 1e6, (prepared_ns - ready_ns) / 1e6, (requeued_ns - prepared_ns) / 1e6);
+  }
   return ret;
 }
 
@@ -1980,6 +2151,7 @@ bool SpectraCamera::processFrame(int buf_idx, uint64_t request_id, uint64_t fram
 
   // in IFE_PROCESSED mode, we can't know the true EOF, so recover it with sensor readout time
   uint64_t timestamp_eof = timestamp + sensor->readout_time_ns;
+  const uint64_t prepared_ns = nanos_since_boot();
 
   // Update buffer and frame data
   buf.cur_buf_idx = buf_idx;
@@ -1995,7 +2167,7 @@ bool SpectraCamera::processFrame(int buf_idx, uint64_t request_id, uint64_t fram
     .request_id = (uint32_t)request_id,
     .timestamp_sof = timestamp,
     .timestamp_eof = timestamp_eof,
-    .processing_time = float((nanos_since_boot() - timestamp_eof) * 1e-9)
+    .processing_time = static_cast<float>((std::max(prepared_ns, timestamp_eof) - timestamp_eof) * 1e-9)
   };
   return true;
 }
@@ -2006,10 +2178,22 @@ bool SpectraCamera::syncFirstFrame(int camera_id, uint64_t request_id, uint64_t 
   // Store the frame data for this camera
   camera_sync_data[camera_id] = SyncData{timestamp, raw_id + 1, staggered};
 
-  // Ensure all cameras are up
+  // The S5K3T1 cabin camera has its own oscillator and does not share a trigger
+  // with the 20 Hz rear pair. Give it an independent frame-id epoch; matching
+  // nominal rates do not provide a stable phase relationship.
+  if (camera_id == 2) {
+    first_frame_synced = true;
+    LOGW("camera 2 using independent cabin frame-id epoch %lu", raw_id + 1);
+    return false;
+  }
+
+  // Ensure both enabled road cameras are up. Ignore the independent cabin
+  // entry in the shared map.
   int enabled_camera_count = std::count_if(std::begin(ALL_CAMERA_CONFIGS), std::end(ALL_CAMERA_CONFIGS),
-                                           [](const auto &config) { return config.enabled; });
-  bool all_cams_up = camera_sync_data.size() == enabled_camera_count;
+                                           [](const auto &config) { return config.enabled && config.camera_num <= 1; });
+  int road_cameras_up = std::count_if(camera_sync_data.begin(), camera_sync_data.end(),
+                                      [](const auto &entry) { return entry.first <= 1; });
+  bool all_cams_up = road_cameras_up == enabled_camera_count;
 
   // Check that camera timestamps are properly aligned:
   // - non-staggered cameras should be within 0.2ms of each other
@@ -2018,7 +2202,7 @@ bool SpectraCamera::syncFirstFrame(int camera_id, uint64_t request_id, uint64_t 
   const uint64_t tolerance_ns = 200000ULL;           // 0.2ms
   bool all_cams_synced = true;
   for (const auto &[cam, sync_data] : camera_sync_data) {
-    if (cam == camera_id) continue;
+    if (cam == camera_id || cam > 1) continue;
     uint64_t diff = std::max(timestamp, sync_data.timestamp) -
                     std::min(timestamp, sync_data.timestamp);
     bool pair_staggered = staggered != sync_data.staggered;
@@ -2033,9 +2217,11 @@ bool SpectraCamera::syncFirstFrame(int camera_id, uint64_t request_id, uint64_t 
     first_frame_synced = true;
     sync_epoch_timestamp = timestamp;
     for (const auto &[cam, sync_data] : camera_sync_data) {
+      if (cam > 1) continue;
       sync_epoch_timestamp = std::min(sync_epoch_timestamp, sync_data.timestamp);
     }
     for (const auto&[cam, sync_data] : camera_sync_data) {
+      if (cam > 1) continue;
       LOGW("camera %d synced on frame_id_offset %ld timestamp %lu", cam, sync_data.frame_id_offset, sync_data.timestamp);
     }
   }

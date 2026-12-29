@@ -15,7 +15,7 @@ from openpilot.selfdrive.ui.sunnypilot.mici.widgets.sunnylink_pairing_dialog imp
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.sunnypilot.sunnylink.api import UNREGISTERED_SUNNYLINK_DONGLE_ID
 from openpilot.system.ui.lib.application import gui_app, MousePos, FontWeight
-from openpilot.system.ui.lib.multilang import tr
+from openpilot.system.ui.lib.multilang import tr, trf
 from openpilot.system.ui.widgets import Widget
 from openpilot.system.ui.widgets.label import UnifiedLabel
 from openpilot.system.ui.widgets.scroller import NavScroller
@@ -178,7 +178,7 @@ class SunnylinkLayoutMici(NavScroller):
       if backup_status == custom.BackupManagerSP.Status.inProgress:
         self._backup_in_progress = True
         self._backup_btn.set_text(tr("backing up"))
-        text = tr(f"{backup_progress}%")
+        text = trf(f"{backup_progress}%")
         self._backup_btn.set_value(text)
 
       elif backup_status == custom.BackupManagerSP.Status.failed:
@@ -200,7 +200,7 @@ class SunnylinkLayoutMici(NavScroller):
       if restore_status == custom.BackupManagerSP.Status.inProgress:
         self._restore_in_progress = True
         self._restore_btn.set_text(tr("restoring"))
-        text = tr(f"{restore_progress}%")
+        text = trf(f"{restore_progress}%")
         self._restore_btn.set_value(text)
 
       elif restore_status == custom.BackupManagerSP.Status.failed:

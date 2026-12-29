@@ -1,14 +1,14 @@
 import json
 import os
-from typing import Any, Dict, Optional
+from typing import Any
 
 from ..config import CARROT_WEB_SETTINGS_PATH
 
 
 WEB_PRIMARY_PAGES = {"last", "carrot", "setting", "tools", "logs", "terminal"}
-WEB_LANGUAGES = {"", "en", "ko", "zh"}
+WEB_LANGUAGES = {"", "en", "ko", "zh", "vi"}
 
-DEFAULT_WEB_SETTINGS: Dict[str, Any] = {
+DEFAULT_WEB_SETTINGS: dict[str, Any] = {
   "auto_update_git_pull": False,
   "start_page": "last",
   "web_language": "",
@@ -35,6 +35,8 @@ def _normalize_language(value: Any) -> str:
     "main_en": "en",
     "main_zh-chs": "zh",
     "main_zh-cht": "zh",
+    "main_vi": "vi",
+    "vi_vn": "vi",
   }
   lang = aliases.get(lang, lang)
   if lang.startswith("ko"):
@@ -43,6 +45,8 @@ def _normalize_language(value: Any) -> str:
     return "zh"
   if lang.startswith("en"):
     return "en"
+  if lang.startswith("vi"):
+    return "vi"
   return lang if lang in WEB_LANGUAGES else ""
 
 
@@ -51,7 +55,7 @@ def _normalize_kmap_url(value: Any) -> str:
   return url or DEFAULT_WEB_SETTINGS["kmap_url"]
 
 
-def sanitize_web_settings(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+def sanitize_web_settings(raw: dict[str, Any] | None) -> dict[str, Any]:
   raw = raw or {}
   settings = dict(DEFAULT_WEB_SETTINGS)
 
@@ -73,16 +77,16 @@ def sanitize_web_settings(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
   return settings
 
 
-def read_web_settings() -> Dict[str, Any]:
+def read_web_settings() -> dict[str, Any]:
   try:
-    with open(CARROT_WEB_SETTINGS_PATH, "r", encoding="utf-8") as f:
+    with open(CARROT_WEB_SETTINGS_PATH, encoding="utf-8") as f:
       raw = json.load(f)
   except Exception:
     return dict(DEFAULT_WEB_SETTINGS)
   return sanitize_web_settings(raw if isinstance(raw, dict) else {})
 
 
-def write_web_settings(settings: Dict[str, Any]) -> Dict[str, Any]:
+def write_web_settings(settings: dict[str, Any]) -> dict[str, Any]:
   clean = sanitize_web_settings(settings)
   os.makedirs(os.path.dirname(CARROT_WEB_SETTINGS_PATH), exist_ok=True)
   tmp_path = CARROT_WEB_SETTINGS_PATH + ".tmp"
@@ -93,7 +97,7 @@ def write_web_settings(settings: Dict[str, Any]) -> Dict[str, Any]:
   return clean
 
 
-def update_web_settings(updates: Dict[str, Any]) -> Dict[str, Any]:
+def update_web_settings(updates: dict[str, Any]) -> dict[str, Any]:
   current = read_web_settings()
   allowed = {key: value for key, value in (updates or {}).items() if key in DEFAULT_WEB_SETTINGS}
   current.update(allowed)

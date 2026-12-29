@@ -12,7 +12,7 @@ from openpilot.common.params import Params
 from openpilot.common.realtime import DT_MDL
 from openpilot.selfdrive.car.cruise import V_CRUISE_UNSET
 from openpilot.sunnypilot import PARAMS_UPDATE_PERIOD
-from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control import BAIC_TARGET_LAT_ACCEL, MIN_V
+from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control import MIN_V
 
 VisionState = custom.LongitudinalPlanSP.SmartCruiseControl.VisionState
 
@@ -21,6 +21,17 @@ ENABLED_STATES = (VisionState.enabled, VisionState.overriding, *ACTIVE_STATES)
 
 _ENTERING_PRED_LAT_ACC_TH = 1.3  # Predicted Lat Acc threshold to trigger entering turn state.
 _ABORT_ENTERING_PRED_LAT_ACC_TH = 1.1  # Predicted Lat Acc threshold to abort entering state if speed drops.
+
+# Route c2 never crossed sunnypilot's common 1.3 m/s^2 entry threshold despite
+# later requesting full BAIC steering authority in several bends. Use a narrow
+# BAIC-only profile: 1.1 rejects small bends while detecting those missed
+# events, and 0.9 provides hysteresis so noisy predictions do not pulse braking.
+_BAIC_ENTERING_PRED_LAT_ACC_TH = 1.1
+_BAIC_ABORT_ENTERING_PRED_LAT_ACC_TH = 0.75
+_BAIC_ENTERING_MIN_HOLD_S = 1.5
+_BAIC_ENTERING_LOW_PRED_HOLD_S = 0.75
+_BAIC_TARGET_LAT_ACC = 1.4  # m/s², X7 curve comfort target.
+_BAIC_CURVE_TARGET_RELEASE_RATE = 0.25  # m/s per second, while entering or turning.
 
 _TURNING_LAT_ACC_TH = 1.6  # Lat Acc threshold to trigger turning state.
 
@@ -43,21 +54,6 @@ _TURNING_ACC_BP = [1.5, 2.3, 3.]  # absolute value of current lat acc
 
 _LEAVING_ACC = 0.5  # Conformable acceleration to regain speed while leaving a turn.
 
-# Keep the BAIC X7's early curve detection while using the requested lateral
-# acceleration as its curve-speed target. OSM MapTargetLatA is deployed from
-# the same BAIC_TARGET_LAT_ACCEL value.
-_BAIC_ENTERING_PRED_LAT_ACC_TH = 0.75
-_BAIC_ABORT_ENTERING_PRED_LAT_ACC_TH = 0.60
-_BAIC_TURNING_LAT_ACC_TH = 0.90
-_BAIC_LEAVING_LAT_ACC_TH = 0.75
-_BAIC_FINISH_LAT_ACC_TH = 0.60
-_BAIC_A_LAT_REG_MAX = BAIC_TARGET_LAT_ACCEL
-_BAIC_ENTERING_SMOOTH_DECEL_BP = [0.75, 1.8]
-_BAIC_ENTERING_SMOOTH_DECEL_V = [-0.10, -0.5]
-_BAIC_TURNING_ACC_BP = [0.8, 1.3, 1.8]
-_BAIC_TURNING_ACC_V = [0.3, 0.0, -0.3]
-
-
 class SmartCruiseControlVision:
   v_target: float = 0
   a_target: float = 0.
@@ -67,6 +63,9 @@ class SmartCruiseControlVision:
   output_a_target: float = 0.
 
   def __init__(self, vehicle_brand: str = ""):
+    is_baic = vehicle_brand == "baic"
+    self.is_baic = is_baic
+    self.baic_curve_v_target = None
     self.params = Params()
     self.frame = -1
     self.long_enabled = False
@@ -79,18 +78,20 @@ class SmartCruiseControlVision:
     self.state = VisionState.disabled
     self.current_lat_acc = 0.
     self.max_pred_lat_acc = 0.
+    self.entering_time = 0.
+    self.entering_low_pred_time = 0.
 
-    is_baic = vehicle_brand == "baic"
     self.entering_pred_lat_acc_th = _BAIC_ENTERING_PRED_LAT_ACC_TH if is_baic else _ENTERING_PRED_LAT_ACC_TH
     self.abort_entering_pred_lat_acc_th = _BAIC_ABORT_ENTERING_PRED_LAT_ACC_TH if is_baic else _ABORT_ENTERING_PRED_LAT_ACC_TH
-    self.turning_lat_acc_th = _BAIC_TURNING_LAT_ACC_TH if is_baic else _TURNING_LAT_ACC_TH
-    self.leaving_lat_acc_th = _BAIC_LEAVING_LAT_ACC_TH if is_baic else _LEAVING_LAT_ACC_TH
-    self.finish_lat_acc_th = _BAIC_FINISH_LAT_ACC_TH if is_baic else _FINISH_LAT_ACC_TH
-    self.target_lat_acc = _BAIC_A_LAT_REG_MAX if is_baic else _A_LAT_REG_MAX
-    self.entering_decel_bp = _BAIC_ENTERING_SMOOTH_DECEL_BP if is_baic else _ENTERING_SMOOTH_DECEL_BP
-    self.entering_decel_v = _BAIC_ENTERING_SMOOTH_DECEL_V if is_baic else _ENTERING_SMOOTH_DECEL_V
-    self.turning_acc_bp = _BAIC_TURNING_ACC_BP if is_baic else _TURNING_ACC_BP
-    self.turning_acc_v = _BAIC_TURNING_ACC_V if is_baic else _TURNING_ACC_V
+    self.turning_lat_acc_th = _TURNING_LAT_ACC_TH
+    self.leaving_lat_acc_th = _LEAVING_LAT_ACC_TH
+    self.finish_lat_acc_th = _FINISH_LAT_ACC_TH
+    self.target_lat_acc = _BAIC_TARGET_LAT_ACC if is_baic else _A_LAT_REG_MAX
+    self.entering_decel_bp = _ENTERING_SMOOTH_DECEL_BP
+    self.entering_decel_v = _ENTERING_SMOOTH_DECEL_V
+    self.turning_acc_bp = _TURNING_ACC_BP
+    self.turning_acc_v = _TURNING_ACC_V
+    self.min_activation_v = MIN_V
 
   def get_a_target_from_control(self) -> float:
     return self.a_target
@@ -139,7 +140,7 @@ class SmartCruiseControlVision:
         # ENABLED
         if self.state == VisionState.enabled:
           # Do not enter a turn control cycle if the speed is low.
-          if self.v_ego <= MIN_V:
+          if self.v_ego <= self.min_activation_v:
             pass
           # If significant lateral acceleration is predicted ahead, then move to Entering turn state.
           elif self.max_pred_lat_acc >= self.entering_pred_lat_acc_th:
@@ -152,11 +153,17 @@ class SmartCruiseControlVision:
 
         # ENTERING
         elif self.state == VisionState.entering:
+          self.entering_time += DT_MDL
+          if self.max_pred_lat_acc < self.abort_entering_pred_lat_acc_th:
+            self.entering_low_pred_time += DT_MDL
+          else:
+            self.entering_low_pred_time = 0.
           # Transition to Turning if current lateral acceleration is over the threshold.
           if self.current_lat_acc >= self.turning_lat_acc_th:
             self.state = VisionState.turning
           # Abort if the predicted lateral acceleration drops
-          elif self.max_pred_lat_acc < self.abort_entering_pred_lat_acc_th:
+          elif (self.entering_time >= _BAIC_ENTERING_MIN_HOLD_S and
+                self.entering_low_pred_time >= _BAIC_ENTERING_LOW_PRED_HOLD_S):
             self.state = VisionState.enabled
 
         # TURNING
@@ -184,6 +191,10 @@ class SmartCruiseControlVision:
 
     enabled = self.state in ENABLED_STATES
     active = self.state in ACTIVE_STATES
+
+    if self.state != VisionState.entering:
+      self.entering_time = 0.
+      self.entering_low_pred_time = 0.
 
     return enabled, active
 
@@ -224,7 +235,21 @@ class SmartCruiseControlVision:
     self.is_enabled, self.is_active = self._update_state_machine()
     self.a_target = self._update_solution()
 
+    baic_in_curve = self.is_baic and self.state in (VisionState.entering, VisionState.turning)
+    if baic_in_curve:
+      # The normal turning profile can request positive acceleration while
+      # the prediction still calls for a lower speed. Keep that cap in force
+      # instead of raising it by four seconds of positive acceleration.
+      self.a_target = min(self.a_target, 0.)
     self.output_v_target = self.get_v_target_from_control()
+    if baic_in_curve:
+      self.output_v_target = max(self.output_v_target, MIN_V)
+      if self.baic_curve_v_target is not None:
+        self.output_v_target = min(self.output_v_target,
+                                   self.baic_curve_v_target + _BAIC_CURVE_TARGET_RELEASE_RATE * DT_MDL)
+      self.baic_curve_v_target = self.output_v_target
+    else:
+      self.baic_curve_v_target = None
     self.output_a_target = self.get_a_target_from_control()
 
     self.frame += 1

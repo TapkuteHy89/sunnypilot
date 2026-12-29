@@ -1,4 +1,6 @@
 #include "system/camerad/cameras/camera_common.h"
+#include "system/camerad/cameras/mi8_road_glare.h"
+#include "system/camerad/cameras/mi8_wide_exposure.h"
 #include "system/camerad/cameras/spectra.h"
 
 #include <poll.h>
@@ -8,12 +10,13 @@
 #include <algorithm>
 #include <cassert>
 #include <cerrno>
-#include <cstdio>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
+
+#include "media/cam_sync.h"
 
 #include "common/params.h"
 #include "common/swaglog.h"
@@ -26,20 +29,6 @@ const bool env_debug_frames = getenv("DEBUG_FRAMES") != nullptr;
 const bool env_log_raw_frames = getenv("LOG_RAW_FRAMES") != nullptr;
 const bool env_ctrl_exp_from_params = getenv("CTRL_EXP_FROM_PARAMS") != nullptr;
 
-static int ae_update_interval() {
-  const char *value = getenv("CAMERA_AE_UPDATE_INTERVAL");
-  if (value == nullptr) {
-    const bool dual_camera = getenv("ENABLE_TELE") != nullptr ||
-                             access("/data/enable_mi8_tele_camera", F_OK) == 0;
-    return dual_camera ? 20 : 1;
-  }
-
-  char *end = nullptr;
-  const long parsed = std::strtol(value, &end, 10);
-  return (end != value && *end == '\0' && parsed >= 1 && parsed <= 20)
-    ? static_cast<int>(parsed) : 1;
-}
-
 static int tele_start_delay_us() {
   constexpr int default_delay_us = 29000;
   const char *value = getenv("MI8_TELE_START_DELAY_US");
@@ -51,70 +40,10 @@ static int tele_start_delay_us() {
     ? static_cast<int>(parsed) : default_delay_us;
 }
 
-// The sensor applies an exposure command three frames later. A 50 ms AE time
-// constant over-corrects that delayed feedback and is visibly unstable when a
-// moving scene changes the metering area. Keep this configurable for tuning,
-// while using a response that settles smoothly over several camera frames.
-static float ae_response_seconds() {
-  constexpr float default_seconds = 0.20f;
-  const char *value = getenv("IMX363_AE_RESPONSE_SECONDS");
-  if (value == nullptr) return default_seconds;
-
-  char *end = nullptr;
-  const float parsed = std::strtof(value, &end);
-  return (end != value && *end == '\0' && std::isfinite(parsed) && parsed >= 0.05f && parsed <= 2.0f)
-    ? parsed : default_seconds;
-}
-
-static float ae_grey_deadband() {
-  constexpr float default_fraction = 0.035f;
-  const char *value = getenv("IMX363_AE_GREY_DEADBAND");
-  if (value == nullptr) return default_fraction;
-
-  char *end = nullptr;
-  const float parsed = std::strtof(value, &end);
-  return (end != value && *end == '\0' && std::isfinite(parsed) && parsed >= 0.005f && parsed <= 0.15f)
-    ? parsed : default_fraction;
-}
-
-// Dual-camera exposure writes stay staggered because the dipper CCI/debug
-// driver is unreliable when both sensors submit command packets together.
-// Four frames gives each camera one private slot every 200 ms (camera 0 at
-// phase 0, camera 1 at phase 2) while a bright-exit recovery is active.
-constexpr int FAST_EXIT_INTERVAL_FRAMES = 4;
-constexpr int FAST_EXIT_CONFIRM_FRAMES = 2;
-constexpr int FAST_EXIT_MONITOR_SKIP = 8;
-
-static float ae_fast_exit_ratio() {
-  // The accepted tunnel route peaked at 1.15x (IMX363) and 1.17x (S5K3M3).
-  // 1.12x catches both exits while remaining well outside the 3.5% steady AE
-  // deadband. Two consecutive frames below make this resistant to one-frame
-  // histogram noise.
-  constexpr float default_ratio = 1.12f;
-  const char *value = getenv("MI8_AE_FAST_EXIT_RATIO");
-  if (value == nullptr) return default_ratio;
-
-  char *end = nullptr;
-  const float parsed = std::strtof(value, &end);
-  return (end != value && *end == '\0' && std::isfinite(parsed) && parsed >= 1.08f && parsed <= 3.0f)
-    ? parsed : default_ratio;
-}
-
-static float ae_fast_exit_delta() {
-  constexpr float default_fraction = 0.035f;
-  const char *value = getenv("MI8_AE_FAST_EXIT_DELTA");
-  if (value == nullptr) return default_fraction;
-
-  char *end = nullptr;
-  const float parsed = std::strtof(value, &end);
-  return (end != value && *end == '\0' && std::isfinite(parsed) && parsed >= 0.025f && parsed <= 0.25f)
-    ? parsed : default_fraction;
-}
-
-
 class CameraState {
 public:
   SpectraCamera camera;
+  std::queue<cam_req_mgr_message> pending_events;
   int exposure_time = 5;
   bool dc_gain_enabled = false;
   int dc_gain_weight = 0;
@@ -129,8 +58,8 @@ public:
   Rect ae_xywh = {};
   float measured_grey_fraction = 0;
   float target_grey_fraction = 0.125;
-  uint64_t last_exposure_update_frame = 0;
-  int overexposed_frame_count = 0;
+  Mi8WideExposureRecovery wide_exposure_recovery;
+  Mi8RoadGlareExposure road_glare_exposure;
 
   float fl_pix = 0;
   std::unique_ptr<PubMaster> pm;
@@ -138,9 +67,8 @@ public:
   CameraState(SpectraMaster *master, const CameraConfig &config) : camera(master, config) {};
   ~CameraState();
   void init(VisionIpcServer *v);
-  void update_exposure_score(float desired_ev, int exp_t, int exp_g_idx, float exp_gain,
-                             bool ignore_transition_cost = false);
-  void set_camera_exposure(float grey_frac, int update_interval, bool fast_recovery = false);
+  void update_exposure_score(float desired_ev, int exp_t, int exp_g_idx, float exp_gain);
+  void set_camera_exposure(float grey_frac, Mi8RoadHighlights highlights, Mi8RoadGlareStats glare);
   void set_exposure_rect();
   void sendState();
 
@@ -171,11 +99,12 @@ void CameraState::set_exposure_rect() {
   // image. The old comma-road reference rectangle only covers the centre
   // 54% x 55% on Mi 8's 1920x1080 binned output; it therefore exposes for a
   // bright centre while leaving the rest of a road scene visibly grey/dark.
-  // Use the same factory-style broad normalized window for both rear sensors.
-  // This makes their exposure statistics comparable and avoids the tele camera
-  // exposing from a much smaller vertical crop. Keep the old focal-length
+  // Use the same factory-style broad normalized window for all three Mi 8
+  // sensors. This makes the rear exposure statistics comparable and lets the
+  // cabin camera meter the driver area without inheriting comma's fisheye crop.
+  // Keep the old focal-length
   // rectangle available for a controlled A/B via MI8_AE_CENTER_ROI=1.
-  if (camera.cc.camera_num <= 1 && getenv("MI8_AE_CENTER_ROI") == nullptr) {
+  if (camera.cc.camera_num <= 2 && getenv("MI8_AE_CENTER_ROI") == nullptr) {
     const int output_width = static_cast<int>(camera.buf.out_img_width);
     const int output_height = static_cast<int>(camera.buf.out_img_height);
     const int margin_x = output_width / 20;
@@ -214,15 +143,8 @@ void CameraState::set_exposure_rect() {
   };
 }
 
-void CameraState::update_exposure_score(float desired_ev, int exp_t, int exp_g_idx, float exp_gain,
-                                        bool ignore_transition_cost) {
-  // During a tunnel exit, allowing the current gain index to penalize a large
-  // downward step makes high gain (and its strong ABF profile) linger after
-  // integration has already shortened. Ignore only that transition term for
-  // emergency downward moves; normal AE keeps the original one-step behavior.
-  const int transition_reference = ignore_transition_cost ? exp_g_idx : gain_idx;
-  float score = camera.sensor->getExposureScore(desired_ev, exp_t, exp_g_idx, exp_gain,
-                                                 transition_reference);
+void CameraState::update_exposure_score(float desired_ev, int exp_t, int exp_g_idx, float exp_gain) {
+  float score = camera.sensor->getExposureScore(desired_ev, exp_t, exp_g_idx, exp_gain, gain_idx);
   if (score < best_ev_score) {
     new_exp_t = exp_t;
     new_exp_g = exp_g_idx;
@@ -230,17 +152,14 @@ void CameraState::update_exposure_score(float desired_ev, int exp_t, int exp_g_i
   }
 }
 
-void CameraState::set_camera_exposure(float grey_frac, int update_interval, bool fast_recovery) {
+void CameraState::set_camera_exposure(float grey_frac, Mi8RoadHighlights highlights, Mi8RoadGlareStats glare) {
   if (!camera.enabled) return;
   std::vector<double> target_grey_minimums = {0.1, 0.1, 0.125}; // wide, road, driver
 
-  // The dipper kernel performs costly diagnostic I2C readback for every sensor
-  // update, so dual-camera AE is intentionally decimated. Preserve the
-  // controller's real-time constants by accounting for skipped frames here.
-  const float dt = 0.05f * update_interval;
+  const float dt = 0.05;
 
   const float ts_grey = 10.0;
-  const float ts_ev = ae_response_seconds();
+  const float ts_ev = 0.05;
 
   const float k_grey = (dt / ts_grey) / (1.0 + dt / ts_grey);
   const float k_ev = (dt / ts_ev) / (1.0 + dt / ts_ev);
@@ -251,41 +170,17 @@ void CameraState::set_camera_exposure(float grey_frac, int update_interval, bool
   // TODO: Lower latency to 2 frames, by using the histogram outputted by the sensor we can do AE before the debayering is complete
 
   const auto &sensor = camera.sensor;
-  const bool sparse_ae = update_interval > 3;
   // Offset idx by one to not get stuck in self loop
-  const float applied_ev = exposure_time * sensor->sensor_analog_gains[gain_idx] * get_gain_factor();
-  const float cur_ev_ = (sparse_ae ? applied_ev : cur_ev[(camera.buf.cur_frame_data.frame_id - 1) % 3]) * sensor->ev_scale;
+  const float cur_ev_ = cur_ev[(camera.buf.cur_frame_data.frame_id - 1) % 3] * sensor->ev_scale;
 
   // Scale target grey between min and 0.4 depending on lighting conditions
   float new_target_grey = std::clamp(0.4 - 0.3 * log2(1.0 + sensor->target_grey_factor*cur_ev_) / log2(6000.0), target_grey_minimums[camera.cc.camera_num], 0.4);
   float target_grey = (1.0 - k_grey) * target_grey_fraction + k_grey * new_target_grey;
 
-  // The IMX363's binned V4L2 path has delayed, quantized grey statistics. Around
-  // equilibrium it alternated between adjacent analog-gain bins every few frames,
-  // creating visible 10% brightness flicker. Do not chase measurement noise inside
-  // this bounded neutral zone; genuine lighting changes still pass through normally.
-  const float grey_error = target_grey - grey_frac;
-  const float measured_grey = std::max(grey_frac, 1e-4f);
-  const float requested_ev = std::clamp(cur_ev_ / sensor->ev_scale * target_grey / measured_grey,
-                                        sensor->min_ev, sensor->max_ev);
-  float desired_ev = std::abs(grey_error) <= ae_grey_deadband()
-    ? cur_ev_ / sensor->ev_scale
-    : requested_ev;
-  if (fast_recovery) {
-    // Bright exits are one-sided and safety-critical for vision. Apply the
-    // measured exposure ratio directly instead of blending it with the stale
-    // dark-scene EV. The four-frame command guard below lets this command take
-    // effect before another emergency correction can be sent.
-    desired_ev = requested_ev;
-  } else if (sparse_ae) {
-    // More than three sensor frames pass between updates, so the previous
-    // command is fully applied; the original three-frame delay ring no longer
-    // represents the observed image.
-    desired_ev = (1.0f - k_ev) * applied_ev + k_ev * desired_ev;
-  } else {
-    const float k = (1.0f - k_ev) / 3.0f;
-    desired_ev = (k * cur_ev[0]) + (k * cur_ev[1]) + (k * cur_ev[2]) + (k_ev * desired_ev);
-  }
+  float desired_ev = std::clamp(cur_ev_ / sensor->ev_scale * target_grey / grey_frac, sensor->min_ev, sensor->max_ev);
+  const float unfiltered_ev = desired_ev;
+  float k = (1.0 - k_ev) / 3.0;
+  desired_ev = (k * cur_ev[0]) + (k * cur_ev[1]) + (k * cur_ev[2]) + (k_ev * desired_ev);
 
   best_ev_score = 1e6;
   new_exp_g = 0;
@@ -312,22 +207,7 @@ void CameraState::set_camera_exposure(float grey_frac, int update_interval, bool
     time_bytes = params.get("CameraDebugExpTime");
   }
 
-  int locked_gain = 0, locked_time = 0;
-  const char *locked = getenv("IMX363_AE_LOCK");
-  const bool lock_exposure = locked != nullptr &&
-    std::sscanf(locked, "%d,%d", &locked_gain, &locked_time) == 2 &&
-    locked_gain >= sensor->analog_gain_min_idx && locked_gain <= sensor->analog_gain_max_idx &&
-    locked_time >= sensor->exposure_time_min && locked_time <= sensor->exposure_time_max;
-
-  if (lock_exposure) {
-    // Diagnostic override for measuring pipeline stability independently of AE.
-    // It is deliberately opt-in and is never enabled in the shipped environment.
-    gain_idx = locked_gain;
-    exposure_time = locked_time;
-    new_exp_g = gain_idx;
-    new_exp_t = exposure_time;
-    enable_dc_gain = false;
-  } else if (gain_bytes.size() > 0 && time_bytes.size() > 0) {
+  if (gain_bytes.size() > 0 && time_bytes.size() > 0) {
     // Override gain and exposure time
     gain_idx = std::stoi(gain_bytes);
     exposure_time = std::stoi(time_bytes);
@@ -336,35 +216,44 @@ void CameraState::set_camera_exposure(float grey_frac, int update_interval, bool
     new_exp_t = exposure_time;
     enable_dc_gain = false;
   } else {
+    if (camera.cc.camera_num == 0) {
+      const auto previous_phase = wide_exposure_recovery.phase;
+      desired_ev = wide_exposure_recovery.update(camera.buf.cur_frame_data.frame_id, highlights, grey_frac, target_grey,
+                                                 cur_ev_ / sensor->ev_scale, unfiltered_ev, desired_ev);
+      if (wide_exposure_recovery.phase != previous_phase &&
+          wide_exposure_recovery.phase != Mi8WideExposureRecovery::Phase::normal) {
+        LOG("Mi 8 wide exposure recovery: %s frame=%u grey=%.3f road_highlights=%.3f/%.3f desired_ev=%.1f",
+            wide_exposure_recovery.phase == Mi8WideExposureRecovery::Phase::highlight ? "highlight" : "saturated",
+            camera.buf.cur_frame_data.frame_id, grey_frac, highlights.left, highlights.right, desired_ev);
+      }
+    }
+    if (camera.cc.camera_num <= 1) {
+      const bool glare_was_active = road_glare_exposure.active;
+      const float glare_ev = road_glare_exposure.update(camera.buf.cur_frame_data.frame_id, glare,
+                                                       cur_ev_ / sensor->ev_scale, unfiltered_ev, desired_ev);
+      if (camera.cc.camera_num != 0 || wide_exposure_recovery.phase == Mi8WideExposureRecovery::Phase::normal) {
+        desired_ev = glare_ev;
+      }
+      if (road_glare_exposure.active && !glare_was_active) {
+        LOG("Mi 8 road glare: camera=%d frame=%u clipped_fraction=%.3f shadow_luma=%d desired_ev=%.1f",
+            camera.cc.camera_num, camera.buf.cur_frame_data.frame_id, glare.clipped_fraction, glare.shadow_luma, desired_ev);
+      }
+    }
     // Simple brute force optimizer to choose sensor parameters to reach desired EV
-    // Normal operation walks one gain index at a time to avoid flicker. A
-    // confirmed overexposed transition may search every lower gain immediately
-    // so digital gain and high-gain ABF do not keep the image soft after the
-    // integration time has fallen.
-    int min_g = fast_recovery ? sensor->analog_gain_min_idx
-                              : std::max(gain_idx - 1, sensor->analog_gain_min_idx);
-    int max_g = fast_recovery ? gain_idx
-                              : std::min(gain_idx + 1, sensor->analog_gain_max_idx);
-    // A mild daylight overshoot only needs a proportional EV correction. Cap
-    // shutter at half a frame only for a genuinely clipped transition; doing
-    // that for the 12% early-warning path would underexpose a high-gain scene.
-    const bool severe_highlight = grey_frac > std::max(target_grey * 1.50f,
-                                                       target_grey + 0.08f);
-    const int exposure_ceiling = fast_recovery && severe_highlight
-      ? std::max(sensor->exposure_time_min, sensor->exposure_time_max / 2)
-      : sensor->exposure_time_max;
+    int min_g = std::max(gain_idx - 1, sensor->analog_gain_min_idx);
+    int max_g = std::min(gain_idx + 1, sensor->analog_gain_max_idx);
     for (int g = min_g; g <= max_g; g++) {
       float gain = sensor->sensor_analog_gains[g] * get_gain_factor();
 
       // Compute optimal time for given gain
-      int t = std::clamp(int(std::round(desired_ev / gain)), sensor->exposure_time_min, exposure_ceiling);
+      int t = std::clamp(int(std::round(desired_ev / gain)), sensor->exposure_time_min, sensor->exposure_time_max);
 
       // Only go below recommended gain when absolutely necessary to not overexpose
       if (g < sensor->analog_gain_rec_idx && t > 20 && g < gain_idx) {
         continue;
       }
 
-      update_exposure_score(desired_ev, t, g, gain, fast_recovery);
+      update_exposure_score(desired_ev, t, g, gain);
     }
   }
 
@@ -376,19 +265,7 @@ void CameraState::set_camera_exposure(float grey_frac, int update_interval, bool
     // Follow the factory ABF34 AEC regions. IMX363 currently exposes four
     // profiles; S5K3M3 exposes all seven through 64x. Hysteresis prevents a
     // small AE fluctuation from changing the DMI bank every frame.
-    if (fast_recovery) {
-      // A tunnel exit may drop several gain stops in one command. Select the
-      // matching lower-noise table immediately instead of walking down one
-      // profile per one-Hz update and leaving the recovered image visibly soft.
-      constexpr float abf_thresholds[] = {2.0f, 4.0f, 8.0f, 14.0f, 32.0f, 48.0f};
-      int desired_profile = 0;
-      for (float threshold : abf_thresholds) {
-        if (analog_gain_frac < threshold ||
-            desired_profile + 1 >= static_cast<int>(camera.sensor->abf34_noise_lut_profiles.size())) break;
-        ++desired_profile;
-      }
-      camera.ife_abf34_profile = desired_profile;
-    } else if (camera.ife_abf34_profile == 0 && analog_gain_frac >= 2.0f) {
+    if (camera.ife_abf34_profile == 0 && analog_gain_frac >= 2.0f) {
       camera.ife_abf34_profile = 1;
     } else if (camera.ife_abf34_profile == 1) {
       if (analog_gain_frac >= 4.0f && camera.sensor->abf34_noise_lut_profiles.size() >= 3) {
@@ -429,12 +306,7 @@ void CameraState::set_camera_exposure(float grey_frac, int update_interval, bool
   dc_gain_enabled = enable_dc_gain;
 
   float gain = analog_gain_frac * get_gain_factor();
-  const float next_ev = exposure_time * gain;
-  if (sparse_ae) {
-    for (float &ev : cur_ev) ev = next_ev;
-  } else {
-    cur_ev[camera.buf.cur_frame_data.frame_id % 3] = next_ev;
-  }
+  cur_ev[camera.buf.cur_frame_data.frame_id % 3] = exposure_time * gain;
 
   // LOGE("ae - camera %d, cur_t %.5f, sof %.5f, dt %.5f", camera.cc.camera_num, 1e-9 * nanos_since_boot(), 1e-9 * camera.buf.cur_frame_data.timestamp_sof, 1e-9 * (nanos_since_boot() - camera.buf.cur_frame_data.timestamp_sof));
 
@@ -469,51 +341,20 @@ void CameraState::sendState() {
     framed.setImage(get_raw_frame_image(&camera.buf));
   }
 
-  // A 2x2 median over an HD frame stalls this shared camera event loop long
-  // enough for modeld to time out once per second. The 8x8 grid still samples
-  // roughly 30k (wide) to 50k (tele) luma pixels across the same broad ROI,
-  // while scanning 16x fewer pixels. Use it for both the one-Hz controller and
-  // transition monitor so AE never delays delivery of the other camera.
-  static const int exposure_interval = ae_update_interval();
-  // Offset camera 1 by half an interval. The dipper CCI/debug driver can fault
-  // its command DMA when both sensors submit an exposure packet together.
-  const int exposure_phase = camera.cc.camera_num * (exposure_interval / 2);
-  const bool regular_update = (meta.frame_id + exposure_phase) % exposure_interval == 0;
-  const bool monitor_fast_exit = camera.cc.stream_type != VISION_STREAM_CABIN;
-
-  float grey_fraction = measured_grey_fraction;
-  if (regular_update || monitor_fast_exit) {
-    const int x_skip = FAST_EXIT_MONITOR_SKIP;
-    const int y_skip = FAST_EXIT_MONITOR_SKIP;
-    grey_fraction = calculate_exposure_value(&camera.buf, ae_xywh, x_skip, y_skip);
-    measured_grey_fraction = grey_fraction;
+  // Mi 8 hardware exception: sunnypilot's 2x2 CPU luma scan stalls this shared
+  // dual-camera event loop. The 8x8 grid covers the same ROI with enough samples
+  // while preserving sunnypilot's per-frame median metering.
+  Mi8RoadHighlights highlights;
+  Mi8RoadGlareStats glare{};
+  if (camera.cc.camera_num == 0) {
+    const auto *yuv = camera.buf.cur_yuv_buf;
+    highlights = measure_mi8_road_highlights(yuv->y, camera.buf.out_img_width, camera.buf.out_img_height, yuv->stride);
   }
-
-  const float fast_exit_threshold = std::max(target_grey_fraction * ae_fast_exit_ratio(),
-                                             target_grey_fraction + ae_fast_exit_delta());
-  if (monitor_fast_exit && grey_fraction > fast_exit_threshold) {
-    overexposed_frame_count = std::min(overexposed_frame_count + 1, FAST_EXIT_CONFIRM_FRAMES);
-  } else {
-    overexposed_frame_count = 0;
+  if (camera.cc.camera_num <= 1) {
+    const auto *yuv = camera.buf.cur_yuv_buf;
+    glare = measure_mi8_road_glare(yuv->y, camera.buf.out_img_width, camera.buf.out_img_height, yuv->stride);
   }
-
-  const uint64_t frames_since_update =
-    last_exposure_update_frame == 0 || meta.frame_id <= last_exposure_update_frame
-      ? exposure_interval : meta.frame_id - last_exposure_update_frame;
-  const int fast_phase = camera.cc.camera_num * (FAST_EXIT_INTERVAL_FRAMES / 2);
-  const bool fast_slot = meta.frame_id % FAST_EXIT_INTERVAL_FRAMES == static_cast<uint64_t>(fast_phase);
-  const bool fast_recovery = monitor_fast_exit &&
-                             overexposed_frame_count >= FAST_EXIT_CONFIRM_FRAMES &&
-                             frames_since_update >= FAST_EXIT_INTERVAL_FRAMES && fast_slot;
-
-  if (regular_update || fast_recovery) {
-    const int effective_interval = fast_recovery
-      ? std::clamp(static_cast<int>(frames_since_update), FAST_EXIT_INTERVAL_FRAMES, exposure_interval)
-      : exposure_interval;
-    set_camera_exposure(grey_fraction, effective_interval, fast_recovery);
-    last_exposure_update_frame = meta.frame_id;
-    if (fast_recovery) overexposed_frame_count = 0;
-  }
+  set_camera_exposure(calculate_exposure_value(&camera.buf, ae_xywh, 8, 8), highlights, glare);
 
   // Send the message
   pm->send(camera.cc.publish_name, msg);
@@ -538,6 +379,14 @@ void camerad_thread() {
 
   v.start_listener();
 
+  v4l2_event_subscription fence_subscription{};
+  fence_subscription.type = CAM_SYNC_V4L_EVENT;
+  fence_subscription.id = CAM_SYNC_V4L_EVENT_ID_CB_TRIG;
+  const bool async_fences = getenv("SPECTRA_ERROR_PROB") == nullptr &&
+                            HANDLE_EINTR(ioctl(m.cam_sync_fd, VIDIOC_SUBSCRIBE_EVENT, &fence_subscription)) == 0;
+  LOGW("Camera fence delivery: %s", async_fences ? "notifications" : "synchronous waits");
+  uint64_t fence_token = 0;
+
   // start devices
   LOG("-- Starting devices");
   for (auto &cam : cams) {
@@ -552,12 +401,58 @@ void camerad_thread() {
   // poll events
   LOG("-- Dequeueing Video events");
   while (!do_exit) {
-    struct pollfd fds[1] = {{.fd = m.video0_fd, .events = POLLPRI}};
-    int ret = poll(fds, std::size(fds), 1000);
+    int timeout_ms = 1000;
+    if (async_fences) {
+      const uint64_t now = nanos_since_boot();
+      for (auto &cam : cams) {
+        while (!cam->camera.async_frame_deadline() && !cam->pending_events.empty()) {
+          const auto event = cam->pending_events.front();
+          cam->pending_events.pop();
+          cam->camera.start_async_frame(event, ++fence_token);
+        }
+        if (const auto deadline = cam->camera.async_frame_deadline()) {
+          const uint64_t remaining_ns = *deadline > now ? *deadline - now : 0;
+          timeout_ms = std::min<uint64_t>(timeout_ms, (remaining_ns + 999'999) / 1'000'000);
+        }
+      }
+    }
+    struct pollfd fds[] = {{.fd = m.video0_fd, .events = POLLPRI},
+                          {.fd = async_fences ? static_cast<int>(m.cam_sync_fd) : -1, .events = POLLPRI}};
+    int ret = poll(fds, std::size(fds), timeout_ms);
     if (ret < 0) {
       if (errno == EINTR || errno == EAGAIN) continue;
       LOGE("poll failed (%d - %d)", ret, errno);
       break;
+    }
+    if (fds[1].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+      LOGE("camera fence poll failed, revents=%d", fds[1].revents);
+      break;
+    }
+
+    if (fds[1].revents & POLLPRI) {
+      v4l2_event fence_event{};
+      while (HANDLE_EINTR(ioctl(fds[1].fd, VIDIOC_DQEVENT, &fence_event)) == 0) {
+        if (fence_event.type != CAM_SYNC_V4L_EVENT || fence_event.id != CAM_SYNC_V4L_EVENT_ID_CB_TRIG) continue;
+        cam_sync_ev_header header{};
+        uint64_t payload[CAM_SYNC_USER_PAYLOAD_SIZE]{};
+        memcpy(&header, fence_event.u.data, sizeof(header));
+        memcpy(payload, fence_event.u.data + sizeof(header), sizeof(payload));
+        for (auto &cam : cams) {
+          if (payload[0] == static_cast<uint64_t>(cam->camera.cc.camera_num) &&
+              cam->camera.handle_fence_event(payload[1], header.sync_obj, header.status == CAM_SYNC_STATE_SIGNALED_SUCCESS)) {
+            cam->sendState();
+          }
+        }
+      }
+      // The downstream cam_sync driver returns ENOENT after the last event.
+      if (errno != EAGAIN && errno != ENOENT) {
+        LOGE("camerad fence VIDIOC_DQEVENT failed, errno=%d", errno);
+        break;
+      }
+    }
+    if (async_fences) {
+      const uint64_t now = nanos_since_boot();
+      for (auto &cam : cams) cam->camera.expire_async_frame(now);
     }
 
     if (!(fds[0].revents & POLLPRI)) continue;
@@ -575,7 +470,9 @@ void camerad_thread() {
 
         for (auto &cam : cams) {
           if (event_data->session_hdl == cam->camera.session_handle) {
-            if (cam->camera.handle_camera_event(event_data)) {
+            if (async_fences) {
+              cam->pending_events.push(*event_data);
+            } else if (cam->camera.handle_camera_event(event_data)) {
               cam->sendState();
             }
             break;

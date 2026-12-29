@@ -5,10 +5,13 @@ This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
 
-from openpilot.cereal import messaging, custom
+import openpilot.cereal.messaging as messaging
+from openpilot.cereal import custom, log
 from opendbc.car import structs
 from openpilot.common.constants import CV
 from openpilot.selfdrive.car.cruise import V_CRUISE_MAX
+from openpilot.selfdrive.controls.lib.baic_stop_distance import VISION_FOLLOW_MAX_GAP_NS
+from openpilot.selfdrive.controls.lib.e2e_longitudinal import baic_follow_lead_in_path
 from openpilot.sunnypilot.selfdrive.controls.lib.e2e_alerts_helper import E2EAlertsHelper
 from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.smart_cruise_control import SmartCruiseControl
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_assist import SpeedLimitAssist
@@ -17,13 +20,35 @@ from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
 from openpilot.sunnypilot.models.helpers import get_active_bundle
 
 LongitudinalPlanSource = custom.LongitudinalPlanSP.LongitudinalPlanSource
+# Production and current sunnypilot name the same wire field differently.
+LEAD_PRESENT_FIELD = "present" if "present" in log.RadarState.LeadData.schema.fields else "status"
+
+
+def baic_following_owns_curve_speed(sm):
+  if not all(sm.valid[s] and sm.alive[s] for s in ("radarState", "modelV2")):
+    return False
+  radar = sm["radarState"]
+  model = sm["modelV2"]
+  if (not 0 < radar.mdMonoTime or
+      not 0 <= sm.logMonoTime["modelV2"] - radar.mdMonoTime <= VISION_FOLLOW_MAX_GAP_NS or
+      str(model.meta.laneChangeState) != "off"):
+    return False
+
+  errors = radar.radarErrors
+  if errors.canError or errors.radarFault or errors.wrongConfig or errors.radarUnavailableTemporary:
+    return False
+
+  return any(getattr(lead, LEAD_PRESENT_FIELD) and lead.radar and lead.radarTrackId >= 0 and
+             lead.modelProb >= 0.85 and 0. < lead.dRel <= 85. and
+             baic_follow_lead_in_path(lead, model, require_lane=True)
+             for lead in (radar.leadOne, radar.leadTwo))
 
 
 class LongitudinalPlannerSP:
   def __init__(self, CP: structs.CarParams, CP_SP: structs.CarParamsSP, mpc):
     self.events_sp = EventsSP()
-    self.resolver = SpeedLimitResolver()
     self.scc = SmartCruiseControl(CP.brand)
+    self.baic_curve_following = CP.brand == "baic" and CP.openpilotLongitudinalControl
     self.resolver = SpeedLimitResolver()
     self.sla = SpeedLimitAssist(CP, CP_SP)
     self.generation = int(model_bundle.generation) if (model_bundle := get_active_bundle()) else None
@@ -32,12 +57,15 @@ class LongitudinalPlannerSP:
 
     self.output_v_target = 0.
     self.output_a_target = 0.
+  @property
+  def mlsim(self) -> bool:
+    # If we don't have a generation set, we assume it's default model. Which as of today are mlsim.
+    return bool(self.generation is None or self.generation >= 11)
 
   def update_targets(self, sm: messaging.SubMaster, v_ego: float, a_ego: float, v_cruise: float) -> tuple[float, float]:
     CS = sm['carState']
     v_cruise_cluster_kph = min(CS.vCruiseCluster, V_CRUISE_MAX)
     v_cruise_cluster = v_cruise_cluster_kph * CV.KPH_TO_MS
-
     # MADS may retain lateral control after brake cancels longitudinal. Curve
     # and speed-limit helpers must follow actual longitudinal authority.
     long_enabled = sm['carControl'].longActive
@@ -60,24 +88,23 @@ class LongitudinalPlannerSP:
       LongitudinalPlanSource.sccMap: (self.scc.map.output_v_target, self.scc.map.output_a_target),
       LongitudinalPlanSource.speedLimitAssist: (self.sla.output_v_target, self.sla.output_a_target),
     }
-
-    # NaviPilot/Carrot publishes its selected turn, camera, bump, and Google
-    # route speed in km/h. Only accept a live, valid, positive command and cap
-    # it at the driver's cruise setpoint. The acceleration seed remains the
-    # current measured value; the current longitudinal planner supplies the
-    # jerk-limited transition instead of reviving the legacy Carrot MPC fork.
-    if sm.alive['carrotMan'] and sm.valid['carrotMan']:
-      carrot_v_target = sm['carrotMan'].desiredSpeed * CV.KPH_TO_MS
-      if 0. < carrot_v_target < v_cruise:
-        targets[LongitudinalPlanSource.carrot] = (carrot_v_target, a_ego)
+    # Keep curve forecasts running for immediate re-entry after the lead is lost.
+    # Only the independent curve speed candidates yield to validated following.
+    if self.baic_curve_following and long_enabled and not long_override and baic_following_owns_curve_speed(sm):
+      del targets[LongitudinalPlanSource.sccVision]
+      del targets[LongitudinalPlanSource.sccMap]
 
     self.source = min(targets, key=lambda k: targets[k][0])
     self.output_v_target, self.output_a_target = targets[self.source]
     return self.output_v_target, self.output_a_target
 
-  def update(self, sm: messaging.SubMaster) -> None:
+  def update(self, sm: messaging.SubMaster, carrot=None) -> None:
     self.events_sp.clear()
     self.e2e_alerts_helper.update(sm, self.events_sp)
+    # Merge carrot traffic events into SP events channel
+    if carrot is not None:
+      for e in carrot.events.names:
+        self.events_sp.add(e)
 
   def publish_longitudinal_plan_sp(self, sm: messaging.SubMaster, pm: messaging.PubMaster) -> None:
     plan_sp_send = messaging.new_message('longitudinalPlanSP')

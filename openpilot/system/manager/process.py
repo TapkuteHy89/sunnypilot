@@ -169,7 +169,14 @@ class PythonProcess(ManagerProcess):
       self.stop()
 
     if self.proc is not None:
-      return
+      # Mi 8 service restarts can briefly overlap an exiting publisher with its
+      # replacement. If PubMaster aborts on that collision, retain manager-owned
+      # lifecycle behavior by clearing the completed child and retrying here.
+      if self.proc.exitcode is not None:
+        cloudlog.warning(f"{self.name} died with exitcode {self.proc.exitcode}, cleaning up for restart")
+        self.proc = None
+      else:
+        return
 
     cloudlog.info(f"starting python {self.module}")
     self.proc = Process(name=self.name, target=self.launcher, args=(self.module, self.name))

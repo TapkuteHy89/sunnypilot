@@ -164,13 +164,18 @@ void CameraBuf::init(void *device_id, void *context, SpectraCamera *cam, VisionI
   if (cam->cc.output_type != ISP_IFE_PROCESSED) {
     camera_bufs_raw = std::make_unique<VisionBuf[]>(frame_buf_count);
 
-    const int raw_frame_size = (sensor->frame_height + sensor->extra_height) * sensor->frame_stride;
+    // Keep the IFE/BPS plane stride equal to the physical packed payload, but
+    // map enough backing memory for Qualcomm's 16-byte DMA row alignment.
+    const int raw_alloc_stride = (sensor->frame_stride + 15) & ~15;
+    const int raw_frame_size = (sensor->frame_height + sensor->extra_height) * raw_alloc_stride;
     for (int i = 0; i < frame_buf_count; i++) {
       camera_bufs_raw[i].allocate(raw_frame_size);
       // xiaomi8: VisionBuf has no init_cl in new API; CL buffers created on-demand below
     }
     LOGD("allocated %d CL buffers", frame_buf_count);
+    if (cam->cc.camera_num == 2) LOG("camera 2 S5K3T1 RAW buffers ready");
   }
+  if (cam->cc.output_type == ISP_BPS_PROCESSED) assert(camera_bufs_raw != nullptr);
 
   // the encoder HW tells us the size it wants after setting it up.
   // TODO: VENUS_BUFFER_SIZE should give the size, but it's too small. dependent on encoder settings?
@@ -184,10 +189,12 @@ void CameraBuf::init(void *device_id, void *context, SpectraCamera *cam, VisionI
 
   vipc_server->create_buffers_with_sizes(stream_type, VIPC_BUFFER_COUNT, out_img_width, out_img_height, nv12_size, cam->stride, cam->uv_offset);
   LOGD("created %d YUV vipc buffers with size %dx%d", VIPC_BUFFER_COUNT, cam->stride, cam->y_height);
+  if (cam->cc.camera_num == 2) LOG("camera 2 S5K3T1 cabin VisionIPC allocation complete");
 
-  // The validated Mi 8 path uses direct IFE NV12 for both rear cameras, so no
-  // OpenCL RAW demosaic context is required or linked in the current tree.
-  assert(cam->cc.output_type == ISP_IFE_PROCESSED);
+  // Both hardware-processed paths write NV12 directly into VisionIPC. The
+  // migration tree intentionally has no OpenCL RAW demosaic implementation,
+  // so reject only the software RAW-output mode. The cabin camera uses BPS.
+  assert(cam->cc.output_type == ISP_IFE_PROCESSED || cam->cc.output_type == ISP_BPS_PROCESSED);
 }
 
 CameraBuf::~CameraBuf() {

@@ -7,6 +7,7 @@ See the LICENSE.md file in the root directory for more details.
 """
 
 from collections.abc import Callable
+from functools import partial
 import gc
 import os
 os.environ['GMMU'] = '0'
@@ -19,7 +20,7 @@ from setproctitle import setproctitle
 import openpilot.cereal.messaging as messaging
 from openpilot.common.hardware import COMMA_HARDWARE
 from openpilot.selfdrive.modeld.helpers import chestnut_present, wait_for_chestnut
-from openpilot.selfdrive.modeld.mi8_camera import select_road_streams, get_live_wide_camera_extrinsics
+from openpilot.selfdrive.modeld.mi8_camera import select_road_streams, get_live_wide_camera_extrinsics, road_pair_is_fresh
 from openpilot.cereal import log
 from opendbc.car.structs import car
 from openpilot.cereal.services import SERVICE_LIST
@@ -48,11 +49,13 @@ from openpilot.sunnypilot.modeld_v2.modeld_base import ModelStateBase
 from openpilot.sunnypilot.modeld_v2.helpers import load_model
 from openpilot.sunnypilot.modeld_v2.frame_fusion import fused_with_warp
 from openpilot.sunnypilot.modeld_v2.model_adapters import get_model_adapter
+from openpilot.sunnypilot.modeld_v2.blendful import Blendful
 from openpilot.sunnypilot.models.helpers import get_active_bundle
 from openpilot.sunnypilot.selfdrive.controls.lib.relc import RoadEdgeLaneChangeController
 
 PROCESS_NAME = "openpilot.selfdrive.modeld.modeld_tinygrad"
 BIG_MODEL_TIMEOUT = 60
+BLENDFUL_INPUTS = {'plan', 'lane_lines', 'lane_lines_stds', 'lane_lines_prob'}
 
 
 def _pkl_exists(path):
@@ -229,7 +232,8 @@ class ModelState(ModelStateBase):
     return outputs
 
   def get_action_from_model(self, model_output: dict[str, np.ndarray], prev_action: log.ModelDataV2.Action,
-                            lat_action_t: float, long_action_t: float, v_ego: float) -> log.ModelDataV2.Action:
+                            lat_action_t: float, long_action_t: float, v_ego: float,
+                            blendful: Callable[[float], float] | None = None) -> log.ModelDataV2.Action:
     if 'action' not in model_output:
       plan = model_output['plan'][0]
       desired_accel = get_accel_from_plan(plan[:, Plan.VELOCITY][:, 0], plan[:, Plan.ACCELERATION][:, 0], self.constants.T_IDXS,
@@ -240,7 +244,9 @@ class ModelState(ModelStateBase):
       desired_curvature = get_curvature_from_output(model_output, curvature_plan, v_ego, lat_action_t, self.mlsim)
     else:
       desired_accel = model_output['action'][0, 1]
-      desired_curvature = model_output['action'][0, 0] / (max(1.0, v_ego))**2
+      desired_curvature = model_output['action'][0, 0] / max(2.5, v_ego)**2
+    if blendful is not None:
+      desired_curvature += blendful(desired_curvature)
 
     stop = v_ego < 0.3 and desired_accel < 0.1
     desired_accel = smooth_value(desired_accel, prev_action.desiredAcceleration, self.LONG_SMOOTH_SECONDS)
@@ -279,7 +285,7 @@ def main(demo=False):
       break
     time.sleep(.1)
 
-  vipc_client_main = VisionIpcClient("camerad", vipc_client_main_stream, True)
+  vipc_client_main = VisionIpcClient("camerad", vipc_client_main_stream, not mi8_dual_camera)
   vipc_client_extra = VisionIpcClient("camerad", VisionStreamType.VISION_STREAM_WIDE_ROAD, False)
   cloudlog.warning(f"vision stream set up, main_wide_camera: {main_wide_camera}, use_extra_client: {use_extra_client}")
 
@@ -365,9 +371,15 @@ def main(demo=False):
   long_delay = CP.longitudinalActuatorDelay + model.LONG_SMOOTH_SECONDS
   prev_action = log.ModelDataV2.Action()
 
-  DH = DesireHelper()
+  DH = DesireHelper(require_fresh_nudge=CP.brand == "baic")
+  desire_frames = [queue.shape[0] for loaded_model in (model, small_model) if loaded_model is not None
+                   for name, queue in loaded_model.adapter.input_queues.items() if 'desire' in name and queue.shape[0] > 2]
+  if desire_frames:
+    DH.turn_repulse = min(desire_frames) - 2
   meta_constants = load_meta_constants()
   RELC = RoadEdgeLaneChangeController()
+  blendful = Blendful()
+  blendful_enabled = False
 
   while True:
     # Keep receiving frames until we are at least 1 frame ahead of previous extra frame
@@ -407,6 +419,10 @@ def main(demo=False):
       buf_extra = buf_main
       meta_extra = meta_main
 
+    if mi8_dual_camera and not road_pair_is_fresh(meta_main.timestamp_sof, meta_extra.timestamp_sof,
+                                                  time.clock_gettime_ns(time.CLOCK_BOOTTIME)):
+      continue
+
     sm.update(0)
     desire = DH.desire
     is_rhd = sm["driverMonitoringState"].isRHD
@@ -416,6 +432,7 @@ def main(demo=False):
       model.lat_delay = get_lat_delay(params, sm["lateralDelay"].lateralDelay)
       model.PLANPLUS_CONTROL = params.get("PlanplusControl", return_default=True)
       camera_offset_helper.set_offset(params.get("CameraOffset", return_default=True))
+      blendful_enabled = params.get_bool("Blendful")
     lat_delay = model.lat_delay + model.LAT_SMOOTH_SECONDS
     if sm.updated["extrinsicsCalibration"] and sm.seen['narrowRoadCameraState'] and sm.seen['deviceState']:
       device_from_calib_euler = np.array(sm["extrinsicsCalibration"].rpyCalib, dtype=np.float32)
@@ -427,8 +444,9 @@ def main(demo=False):
         device_from_calib_euler, main_intrinsics, False,
         wide_camera_from_device_euler if main_wide_camera and mi8_dual_camera else None,
       ).astype(np.float32)
+      extra_intrinsics = dc.wide_road.intrinsics if use_extra_client or main_wide_camera else dc.narrow_road.intrinsics
       model_transform_extra = get_warp_matrix(
-        device_from_calib_euler, dc.wide_road.intrinsics, True,
+        device_from_calib_euler, extra_intrinsics, True,
         wide_camera_from_device_euler if mi8_dual_camera else None,
       ).astype(np.float32)
       model_transform_main, model_transform_extra = camera_offset_helper.update(model_transform_main, model_transform_extra, sm, main_wide_camera)
@@ -497,7 +515,12 @@ def main(demo=False):
 
       if not sm['carControl'].latActive:
         prev_action.desiredCurvature = sm['controlsState'].curvature
-      action = model.get_action_from_model(model_output, prev_action, lat_action_t, long_action_t, v_ego)
+      blendful_active = desire == log.Desire.none and DH.lane_change_state == log.LaneChangeState.off
+      action = model.get_action_from_model(
+        model_output, prev_action, lat_action_t, long_action_t, v_ego,
+        partial(blendful.update, model_output, v_ego, blendful_active,
+                enabled=blendful_enabled and BLENDFUL_INPUTS <= model_output.keys()),
+      )
       prev_action = action
       fill_model_msg(drivingdata_send, modelv2_send, model_output, action,
                      publish_state, meta_main.frame_id, meta_extra.frame_id, frame_id,
@@ -510,17 +533,26 @@ def main(demo=False):
       lane_change_prob = l_lane_change_prob + r_lane_change_prob
       left_edge, right_edge = RELC.update_and_fill(modelv2_send.modelV2, mdv2sp_send.modelDataV2SP, v_ego)
       carrot_man = sm['carrotMan'] if sm.alive['carrotMan'] and sm.valid['carrotMan'] else None
-      DH.update(sm['carState'], sm['carControl'].latActive, lane_change_prob, carrot_man=carrot_man,
-                left_edge_detected=left_edge, right_edge_detected=right_edge)
+      external_blinker = carrot_man.extBlinker if carrot_man is not None else 0
+      DH.update(sm['carState'], sm['carControl'].latActive, lane_change_prob,
+                left_edge_detected=left_edge, right_edge_detected=right_edge,
+                external_blinker=external_blinker, carrot_man=carrot_man)
       modelv2_send.modelV2.meta.laneChangeState = DH.lane_change_state
       modelv2_send.modelV2.meta.laneChangeDirection = DH.lane_change_direction
       mdv2sp_send.valid = modelv2_send.valid
       mdv2sp_send.modelDataV2SP.laneTurnDirection = DH.lane_turn_direction
+      mdv2sp_send.modelDataV2SP.blendfulCurvature = blendful.curvature
+      mdv2sp_send.modelDataV2SP.blendfulTrust = float(blendful.trust)
+      mdv2sp_send.modelDataV2SP.modelCurvature = float(blendful.model_curvature)
+      mdv2sp_send.modelDataV2SP.blendfulGoingAround = bool(blendful.going_around)
+      mdv2sp_send.modelDataV2SP.blendfulLeftProb = blendful.l_prob
+      mdv2sp_send.modelDataV2SP.blendfulRightProb = blendful.r_prob
+      mdv2sp_send.modelDataV2SP.blendfulLaneWidth = float(blendful.lane_width.x)
       drivingdata_send.drivingModelData.meta.laneChangeState = DH.lane_change_state
       drivingdata_send.drivingModelData.meta.laneChangeDirection = DH.lane_change_direction
 
       fill_pose_msg(posenet_send, model_output, meta_main.frame_id, vipc_dropped_frames, meta_main.timestamp_eof,
-                    live_calib_seen, wide_camera_from_device_euler if mi8_dual_camera else None)
+                    live_calib_seen)
       pm.send('modelV2', modelv2_send)
       pm.send('drivingModelData', drivingdata_send)
       pm.send('cameraOdometry', posenet_send)

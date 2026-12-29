@@ -37,7 +37,11 @@ MIN_ENGAGE_BUFFER = 2  # secs
 
 VERSION = 1  # bump this to invalidate old parameter caches
 ALLOWED_CARS = ['toyota', 'hyundai', 'rivian', 'honda', 'volkswagen', 'baic']
-BAIC_LAT_ACCEL_OFFSET_LIMIT = 0.15
+# Route 00000119 and the current 000001ac cache both pinned this estimate at
+# -0.15 m/s^2. On the X7 that behaves like a persistent one-direction torque
+# bias instead of a reliable device-roll correction, so retain factor/friction
+# learning while forcing only the learned offset to zero.
+BAIC_LAT_ACCEL_OFFSET_LIMIT = 0.0
 
 
 def slope2rot(slope):

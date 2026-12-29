@@ -21,7 +21,11 @@ R = 6373000.0  # approximate radius of earth in meters
 TO_RADIANS = math.pi / 180
 TO_DEGREES = 180 / math.pi
 TARGET_JERK = -0.6  # m/s^3 There's some jounce limits that are not consistent so we're fudging this some
-TARGET_ACCEL = -1.2  # m/s^2 should match up with the long planner limit
+# Keep the map braking-distance model aligned with get_cruise_accel() in the
+# current longitudinal planner.  Using the historical -1.2 m/s^2 value makes
+# SCC-M wait much too long before handing a low curve target to a planner that
+# is deliberately capped at -0.5 m/s^2.
+TARGET_ACCEL = -0.5
 TARGET_OFFSET = 1.0  # seconds - This controls how soon before the curve you reach the target velocity. It also helps
                      # reach the target velocity when inaccuracies in the distance modeling logic would cause overshoot.
                      # The value is multiplied against the target velocity to determine the additional distance. This is

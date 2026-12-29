@@ -58,6 +58,26 @@ Panda *connect(std::string serial) {
     return nullptr;
   }
 
+  if (const char *expected_signature = getenv("BOARDD_LEGACY_PANDA_SIGNATURE")) {
+    if (panda->hw_type != cereal::PandaState::PandaType::BLACK_PANDA) {
+      throw std::runtime_error("Mi8 legacy firmware guard requires a Black Panda");
+    }
+
+    const auto firmware_signature = panda->get_firmware_version();
+    if (!firmware_signature.has_value() || firmware_signature->size() != 128U) {
+      throw std::runtime_error("Unable to read the Black Panda firmware signature");
+    }
+
+    const std::string actual_signature = util::hexdump(firmware_signature->data(), firmware_signature->size());
+    const std::string expected(expected_signature);
+    if (expected.size() != 256U || actual_signature != expected) {
+      LOGE("Mi8 Black Panda firmware signature mismatch: actual %.16s expected %.16s",
+           actual_signature.c_str(), expected.c_str());
+      throw std::runtime_error("Black Panda firmware signature mismatch; refusing CAN startup");
+    }
+    LOGW("Mi8 Black Panda firmware signature verified: %.16s", actual_signature.c_str());
+  }
+
   // common panda config
   if (getenv("BOARDD_LOOPBACK")) {
     panda->set_loopback(true);
@@ -191,6 +211,13 @@ void fill_panda_can_state(cereal::PandaState::PandaCanState::Builder &cs, const 
   cs.setCanCoreResetCnt(can_health.can_core_reset_cnt);
 }
 
+static constexpr bool has_per_bus_can_health(cereal::PandaState::PandaType hw_type) {
+  return hw_type != cereal::PandaState::PandaType::BLACK_PANDA;
+}
+
+static_assert(!has_per_bus_can_health(cereal::PandaState::PandaType::BLACK_PANDA));
+static_assert(has_per_bus_can_health(cereal::PandaState::PandaType::RED_PANDA));
+
 std::optional<bool> send_panda_states(PubMaster *pm, Panda *panda, bool is_onroad, bool spoofing_started, bool always_offroad) {
   // build msg
   MessageBuilder msg;
@@ -205,12 +232,15 @@ std::optional<bool> send_panda_states(PubMaster *pm, Panda *panda, bool is_onroa
   health_t health = *health_opt;
 
   std::array<can_health_t, PANDA_CAN_CNT> can_health{};
-  for (uint32_t i = 0; i < PANDA_CAN_CNT; i++) {
-    auto can_health_opt = panda->get_can_state(i);
-    if (!can_health_opt) {
-      return std::nullopt;
+  const bool can_health_available = has_per_bus_can_health(panda->hw_type);
+  if (can_health_available) {
+    for (uint32_t i = 0; i < PANDA_CAN_CNT; i++) {
+      auto can_health_opt = panda->get_can_state(i);
+      if (!can_health_opt) {
+        return std::nullopt;
+      }
+      can_health[i] = *can_health_opt;
     }
-    can_health[i] = *can_health_opt;
   }
 
   if (spoofing_started) {
@@ -242,9 +272,11 @@ std::optional<bool> send_panda_states(PubMaster *pm, Panda *panda, bool is_onroa
   auto ps = pss[0];
   fill_panda_state(ps, panda->hw_type, health);
 
-  auto cs = std::array{ps.initCanState0(), ps.initCanState1(), ps.initCanState2()};
-  for (uint32_t j = 0; j < PANDA_CAN_CNT; j++) {
-    fill_panda_can_state(cs[j], can_health[j]);
+  if (can_health_available) {
+    auto cs = std::array{ps.initCanState0(), ps.initCanState1(), ps.initCanState2()};
+    for (uint32_t j = 0; j < PANDA_CAN_CNT; j++) {
+      fill_panda_can_state(cs[j], can_health[j]);
+    }
   }
 
   // Convert faults bitset to capnp list

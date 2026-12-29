@@ -31,8 +31,6 @@ if [ -f /TICI ]; then
   # Validated IMX363 20 Hz profile used by the production Mi 8 port.
   export IMX363_BINNED=1
   export IMX363_20FPS=1
-  export IMX363_AE_RESPONSE_SECONDS=0.35
-  export IMX363_AE_GREY_DEADBAND=0.045
   export IMX363_DIGITAL_GAIN=1
 
   # Avoid allocator fragmentation on the memory-constrained phone image.

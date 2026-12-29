@@ -17,6 +17,8 @@ from openpilot.sunnypilot.sunnylink.utils import sunnylink_need_register, sunnyl
 
 WEBCAM = os.getenv("USE_WEBCAM") is not None
 MI8_HARDWARE = COMMA_HARDWARE and is_mi8_hardware()
+MI8_DMS = MI8_HARDWARE and os.path.isfile("/data/enable_mi8_cabin_camera")
+DMS_ENABLED = (WEBCAM or not PC) and (not MI8_HARDWARE or MI8_DMS)
 
 # The BAIC port is identified reliably from passive CAN. The Mi 8 has no
 # validated firmware database, so active UDS probing only produces expected
@@ -80,8 +82,25 @@ def only_onroad(started: bool, params: Params, CP: car.CarParams) -> bool:
 def navigation(started: bool, params: Params, CP: car.CarParams) -> bool:
   return started and params.get_bool("NavigationEnabled")
 
+def navigation_renderer(started: bool, params: Params, CP: car.CarParams) -> bool:
+  # Mi 8 receives navRoute/navInstruction from the external NaviPilot bridge.
+  # Keep navd disabled to preserve single-publisher ownership, but run mapsd as
+  # the route consumer/renderer while onroad.
+  return started and (MI8_HARDWARE or params.get_bool("NavigationEnabled"))
+
 def only_offroad(started: bool, params: Params, CP: car.CarParams) -> bool:
   return not started
+
+def mi8_oem_logging(started: bool, params: Params, CP: car.CarParams) -> bool:
+  return not started and params.get_bool("OffroadMode") and not params.get_bool("DisableLogging")
+
+
+def mi8_radar_calibration(started: bool, params: Params, CP: car.CarParams) -> bool:
+  return not started and not params.get_bool("DisableLogging")
+
+
+def mi8_road_review(started: bool, params: Params, CP: car.CarParams) -> bool:
+  return started and not params.get_bool("DisableLogging")
 
 def livestream(started: bool, params: Params, CP: car.CarParams) -> bool:
   return params.get_bool("IsLiveStreaming")
@@ -128,6 +147,9 @@ procs = [
   DaemonProcess("manage_athenad", "openpilot.system.athena.manage_athenad", "AthenadPid", enabled=not MI8_HARDWARE),
 
   NativeProcess("loggerd", "openpilot/system/loggerd", ["python3", "./mi8_loggerd.py"] if MI8_HARDWARE else ["./loggerd"], logging),
+  PythonProcess("mi8_oem_loggerd", "openpilot.system.loggerd.mi8_oem_loggerd", mi8_oem_logging, enabled=MI8_HARDWARE),
+  PythonProcess("mi8_radar_calibrationd", "openpilot.system.loggerd.mi8_radar_calibrationd", mi8_radar_calibration, enabled=MI8_HARDWARE),
+  PythonProcess("mi8_road_reviewd", "openpilot.system.loggerd.mi8_road_reviewd", mi8_road_review, enabled=MI8_HARDWARE),
   NativeProcess("encoderd", "openpilot/system/loggerd", ["./encoderd"], only_onroad, enabled=not MI8_HARDWARE),
   NativeProcess("stream_encoderd", "openpilot/system/loggerd", ["./encoderd", "--stream"], or_(livestream, notcar), enabled=not MI8_HARDWARE),
   PythonProcess("logmessaged", "openpilot.system.logmessaged", always_run),
@@ -142,9 +164,9 @@ procs = [
 
   PythonProcess("modeld", "openpilot.selfdrive.modeld.modeld", and_(only_onroad, is_stock_model)),
   PythonProcess("navd", "openpilot.selfdrive.navigation.navd", navigation),
-  PythonProcess("mapsd", "openpilot.selfdrive.navigation.mapsd", navigation),
+  PythonProcess("mapsd", "openpilot.selfdrive.navigation.mapsd", navigation_renderer),
   PythonProcess("dmonitoringmodeld", "openpilot.selfdrive.modeld.dmonitoringmodeld", driverview,
-                enabled=(WEBCAM or not PC) and not MI8_HARDWARE),
+                enabled=DMS_ENABLED),
 
   PythonProcess("sensord", "openpilot.system.sensord.sensord", only_onroad, enabled=(not PC or MI8_HARDWARE)),
   PythonProcess("ui", "openpilot.selfdrive.ui.ui", always_run),
@@ -159,7 +181,7 @@ procs = [
   PythonProcess("card", "openpilot.selfdrive.car.card", only_onroad),
   PythonProcess("deleter", "openpilot.system.loggerd.deleter", always_run),
   PythonProcess("dmonitoringd", "openpilot.selfdrive.monitoring.dmonitoringd", driverview,
-                enabled=(WEBCAM or not PC) and not MI8_HARDWARE),
+                enabled=DMS_ENABLED),
   PythonProcess("qcomgpsd", "openpilot.system.qcomgpsd.qcomgpsd", qcomgps, enabled=COMMA_HARDWARE),
   PythonProcess("broadcomgpsd", "openpilot.system.broadcomgpsd.broadcomgpsd", broadcomgps),
   PythonProcess("pandad", "openpilot.selfdrive.pandad.pandad", always_run),

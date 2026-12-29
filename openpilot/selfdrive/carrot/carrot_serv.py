@@ -21,6 +21,7 @@ from openpilot.common.hardware import PC
 from openpilot.sunnypilot.navd.helpers import Coordinate
 from opendbc.car.common.conversions import Conversions as CV
 from openpilot.common.realtime import DT_MDL
+from openpilot.common.swaglog import cloudlog
 
 BLINKER_NONE = 0
 BLINKER_LEFT = 1
@@ -28,6 +29,7 @@ BLINKER_RIGHT = 2
 BLINKER_BOTH = 3
 VIETMAP_DATA_MAX_AGE_MS = 30_000
 NAVIGATION_DATA_MAX_AGE_S = 5.0
+REMOTE_LANE_CHANGE_MAX_S = 8.0
 
 nav_type_mapping = {
   12: ("turn", "left", 1),
@@ -272,9 +274,12 @@ class CarrotServ:
     self.autoKeepForkSpeed = 5
     self.showDebugLog = 0
     self.param_frame = 0
+    self.route_slew_speed = 250.0
     self.atc_speed_decal = 0
     self.fork_speed_keep_time = -1
     self.ext_blinker = BLINKER_NONE
+    self.remote_lane_change_blinker = BLINKER_NONE
+    self.remote_lane_change_until = 0.0
     self.ext_state = 0
     self.desired_speed = 30
     self.left_blind = False
@@ -345,6 +350,7 @@ class CarrotServ:
       self.carrotCmdIndex_last = self.carrotCmdIndex
       command_handlers = {
         "DETECT": self._handle_detect_command,
+        "LANECHANGE": self._handle_lane_change_command,
       }
 
       handler = command_handlers.get(self.carrotCmd)
@@ -356,6 +362,24 @@ class CarrotServ:
     if self.traffic_light_count < 0:
       self.traffic_light_count = -1
       self.traffic_state = 0
+
+  def _handle_lane_change_command(self, xArg):
+    direction = str(xArg or "").strip().upper()
+    requested = {"LEFT": BLINKER_LEFT, "RIGHT": BLINKER_RIGHT}.get(direction, BLINKER_NONE)
+    self.remote_lane_change_blinker = requested
+    self.remote_lane_change_until = time.monotonic() + REMOTE_LANE_CHANGE_MAX_S if requested else 0.0
+    if requested:
+      cloudlog.info("carrot remote lane-change request: %s", direction)
+    else:
+      cloudlog.warning("ignored invalid carrot lane-change direction: %r", xArg)
+
+  def _apply_remote_lane_change_request(self, now=None):
+    now = time.monotonic() if now is None else now
+    if self.remote_lane_change_blinker != BLINKER_NONE and now < self.remote_lane_change_until:
+      self.ext_blinker = self.remote_lane_change_blinker
+    elif self.remote_lane_change_blinker != BLINKER_NONE:
+      self.remote_lane_change_blinker = BLINKER_NONE
+      self.remote_lane_change_until = 0.0
 
   def _handle_detect_command(self, xArg):
     elements = [e.strip() for e in xArg.split(',')]
@@ -438,6 +462,16 @@ class CarrotServ:
     else:
       speed_mps = math.sqrt(temp)
     return max(safe_speed_kph, min(250, speed_mps * 3.6))
+
+  def _apply_route_speed_slew(self, desired_speed, source, v_ego_kph):
+    if source == "route":
+      if self.source_last != "route":
+        self.route_slew_speed = max(v_ego_kph, desired_speed)
+      else:
+        self.route_slew_speed = max(desired_speed, self.route_slew_speed - 0.4)
+      return self.route_slew_speed
+    self.route_slew_speed = max(v_ego_kph, desired_speed)
+    return desired_speed
 
   def _update_tbt(self):
     #xTurnInfo : 1: left turn, 2: right turn, 3: left lane change, 4: right lane change, 5: rotary, 6: tg, 7: arrive or uturn
@@ -861,6 +895,8 @@ class CarrotServ:
     return atc_desired, atc_type, atc_speed, atc_dist
 
   def update_nav_instruction(self, sm):
+    if 'navInstruction' not in sm.services:
+      return
     if sm.alive['navInstruction'] and sm.valid['navInstruction']:
       msg_nav = sm['navInstruction']
 
@@ -921,7 +957,33 @@ class CarrotServ:
         self.xSpdDist = distance
         self.xSpdType =xSpdType
 
-  def update_navi(self, remote_ip, sm, pm, vturn_speed, coords, distances, route_speed):
+  def _external_navigation_available(self):
+    return self.navigation_valid and self.navigation_source in ("google_nav", "osm-local")
+
+  def _fill_navigation_instruction(self, instruction):
+    instruction.distanceRemaining = self.nGoPosDist
+    instruction.timeRemaining = self.nGoPosTime
+    instruction.speedLimit = self.nRoadLimitSpeed / 3.6 if self.nRoadLimitSpeed > 0 else 0
+    instruction.maneuverDistance = float(self.nTBTDist)
+    instruction.maneuverSecondaryText = self.szNearDirName
+    if self.szFarDirName:
+      instruction.maneuverSecondaryText += f"[{self.szFarDirName}]"
+    instruction.maneuverPrimaryText = self.szTBTMainText
+    instruction.timeRemainingTypical = self.nGoPosTime
+
+    nav_type, nav_modifier, _ = nav_type_mapping.get(self.nTBTTurnType, ("invalid", "", -1))
+    nav_type_next, nav_modifier_next, _ = nav_type_mapping.get(self.nTBTTurnTypeNext, ("invalid", "", -1))
+    instruction.maneuverType = nav_type
+    instruction.maneuverModifier = nav_modifier
+
+    maneuvers = []
+    if self.nTBTTurnType >= 0:
+      maneuvers.append({"distance": float(self.xDistToTurn), "type": nav_type, "modifier": nav_modifier})
+      if self.nTBTDistNext >= self.nTBTDist:
+        maneuvers.append({"distance": float(self.nTBTDistNext), "type": nav_type_next, "modifier": nav_modifier_next})
+    instruction.allManeuvers = maneuvers
+
+  def update_navi(self, remote_ip, sm, pm, vturn_speed, coords, distances, route_speed, publish_canonical_navigation=False):
 
     self.debugText = ""
     self.update_params()
@@ -1067,6 +1129,7 @@ class CarrotServ:
       #speed_n_sources.append((self.calculate_current_speed(dist, speed * self.mapTurnSpeedFactor, 0, 1.2), "route"))
 
     desired_speed, source = min(speed_n_sources, key=lambda x: x[0])
+    desired_speed = self._apply_route_speed_slew(desired_speed, source, v_ego_kph)
 
     if CS is not None:
       if source != self.source_last:
@@ -1129,6 +1192,7 @@ class CarrotServ:
       self.left_sec = left_sec
 
     self._update_cmd()
+    self._apply_remote_lane_change_request()
     msg = messaging.new_message('carrotMan')
     msg.valid = True
     msg.carrotMan.activeCarrot = self.active_carrot
@@ -1144,6 +1208,8 @@ class CarrotServ:
     msg.carrotMan.xDistToTurn = int(self.xDistToTurn)
     msg.carrotMan.xTurnCountDown = int(left_tbt_sec)
     msg.carrotMan.atcType = self.atcType
+    msg.carrotMan.navigationActive = bool(self.navigation_valid)
+    msg.carrotMan.navigationSource = self.navigation_source
     msg.carrotMan.vTurnSpeed = int(vturn_speed)
     msg.carrotMan.szPosRoadName = self.szPosRoadName + self.debugText
     msg.carrotMan.szTBTMainText = self.szTBTMainText
@@ -1199,47 +1265,13 @@ class CarrotServ:
     pm.send('carrotMan', msg)
 
     inst = messaging.new_message('navInstructionCarrot')
-    if self.active_carrot > 1 and self.active_kisa_count <= 0:
+    external_navigation = self._external_navigation_available() and self.active_kisa_count <= 0
+    if external_navigation:
       inst.valid = True
-
-      instruction = inst.navInstructionCarrot
-      instruction.distanceRemaining = self.nGoPosDist
-      instruction.timeRemaining = self.nGoPosTime
-      instruction.speedLimit = self.nRoadLimitSpeed / 3.6 if self.nRoadLimitSpeed > 0 else 0
-      instruction.maneuverDistance = float(self.nTBTDist)
-      instruction.maneuverSecondaryText = self.szNearDirName
-      if self.szFarDirName and len(self.szFarDirName):
-        instruction.maneuverSecondaryText += "[{}]".format(self.szFarDirName)
-      instruction.maneuverPrimaryText = self.szTBTMainText
-      instruction.timeRemainingTypical = self.nGoPosTime
-
-      navType, navModifier, xTurnInfo1 = "invalid", "", -1
-      if self.nTBTTurnType in nav_type_mapping:
-        navType, navModifier, xTurnInfo1 = nav_type_mapping[self.nTBTTurnType]
-      navTypeNext, navModifierNext, xTurnInfoNext = "invalid", "", -1
-      if self.nTBTTurnTypeNext in nav_type_mapping:
-        navTypeNext, navModifierNext, xTurnInfoNext = nav_type_mapping[self.nTBTTurnTypeNext]
-
-      instruction.maneuverType = navType
-      instruction.maneuverModifier = navModifier
-
-      maneuvers = []
-      if self.nTBTTurnType >= 0:
-        maneuver = {}
-        maneuver['distance'] = float(self.xDistToTurn)
-        maneuver['type'] = navType
-        maneuver['modifier'] = navModifier
-        maneuvers.append(maneuver)
-        if self.nTBTDistNext >= self.nTBTDist:
-          maneuver = {}
-          maneuver['distance'] = float(self.nTBTDistNext)
-          maneuver['type'] = navTypeNext
-          maneuver['modifier'] = navModifierNext
-          maneuvers.append(maneuver)
-
-      instruction.allManeuvers = maneuvers
-    elif sm.alive['navInstruction'] and sm.valid['navInstruction']:
+      self._fill_navigation_instruction(inst.navInstructionCarrot)
+    elif not publish_canonical_navigation and sm.alive['navInstruction'] and sm.valid['navInstruction']:
       # Copy fields individually since NavInstruction and NavInstructionCarrot are different types
+      inst.valid = True
       nav = sm['navInstruction']
       instruction = inst.navInstructionCarrot
       instruction.distanceRemaining = nav.distanceRemaining
@@ -1258,6 +1290,12 @@ class CarrotServ:
         pass
 
     pm.send('navInstructionCarrot', inst)
+    if publish_canonical_navigation:
+      canonical = messaging.new_message('navInstruction')
+      if external_navigation:
+        canonical.valid = True
+        self._fill_navigation_instruction(canonical.navInstruction)
+      pm.send('navInstruction', canonical)
 
   def _update_system_time(self, epoch_time_remote, timezone_remote):
     epoch_time = int(time.time())

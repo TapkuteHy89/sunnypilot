@@ -134,6 +134,11 @@ int S5K3M3::getSlaveAddress(int port) const {
 
 float S5K3M3::getExposureScore(float desired_ev, int exp_t, int exp_g_idx, float exp_gain, int gain_idx) const {
   float score = std::abs(desired_ev - (exp_t * exp_gain));
+  // Mi 8 tele: moving roadside detail smears at the stock ~43 ms twilight exposure.
+  // Prefer ~23 ms (1600 lines) while modest analog gain can sustain the same EV.
+  // Above 4x, let the preferred integration grow back to the full sensor limit.
+  const float preferred_lines = std::max(1600.0f, desired_ev / 4.0f);
+  score += 0.12f * std::max(exp_t - preferred_lines, 0.0f);
   const float gain_cost = exp_g_idx > analog_gain_rec_idx ? analog_gain_cost_high : analog_gain_cost_low;
   score += std::abs(exp_g_idx - analog_gain_rec_idx) * gain_cost;
   const float digital_gain = std::max(exp_gain / s5k3m3_analog_gains[s5k3m3_max_analog_gain_idx], 1.0f);

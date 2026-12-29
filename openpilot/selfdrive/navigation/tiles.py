@@ -13,6 +13,33 @@ from openpilot.selfdrive.navigation.pmtiles import HEADER_LENGTH
 
 CACHE_LIMIT = 64 * 1024 * 1024
 MERGE_GAP = 256 * 1024  # tiles this close together in the archive are fetched in one range request
+LOCAL_ARCHIVE = Path('/data/navigation/basemap.pmtiles')
+PROTOMAPS_BUILDS_URL = 'https://build-metadata.protomaps.dev/builds.json'
+PROTOMAPS_ARCHIVE_URL = 'https://build.protomaps.com/{key}'
+PROTOMAPS_METADATA_TTL = 6 * 60 * 60
+
+
+class LocalTiles:
+  """A complete on-device PMTiles archive, preferred when provisioned."""
+  def __init__(self, path: Path | None = None):
+    self.path = LOCAL_ARCHIVE if path is None else path
+    self.file = self.path.open('rb')
+    self.size = self.path.stat().st_size
+
+  def read(self, offset: int, length: int) -> bytes:
+    self.file.seek(offset)
+    return self.file.read(length)
+
+  def prefetch(self, ranges):
+    pass
+
+  def close(self):
+    self.file.close()
+
+
+def tile_source():
+  """Prefer an offline archive, with the range-cached remote source as fallback."""
+  return LocalTiles() if LOCAL_ARCHIVE.is_file() else RemoteTiles()
 
 
 class RemoteTiles:
@@ -20,7 +47,8 @@ class RemoteTiles:
     self.cache = Path(Paths.comma_home() if PC else '/data') / 'navigation' / 'tiles'
     self.cache.mkdir(parents=True, exist_ok=True, mode=0o700)
     self.session = requests.Session()
-    self.api = Api(Params().get('DongleId'))
+    self.dongle_id = Params().get('DongleId')
+    self.api = Api(self.dongle_id)
     self.url = ''
     self.expires = 0
     self.etag = None
@@ -40,10 +68,7 @@ class RemoteTiles:
   def _fetch(self, offset: int, length: int) -> bytes:
     try:
       if time.time() >= self.expires - 60:  # noqa: TID251 - SAS expiry is a Unix timestamp
-        response = self.api.get(f'v1/{self.api.dongle_id}/nav/tiles', access_token=self.api.get_token(), timeout=10)
-        response.raise_for_status()
-        metadata = response.json()
-        self.url, self.expires = metadata['url'], metadata['expires']
+        self.url, self.expires = self._metadata()
       headers = {'Range': f'bytes={offset}-{offset + length - 1}', 'Accept-Encoding': 'identity'}
       if self.etag is not None:
         headers['If-Match'] = self.etag
@@ -69,6 +94,28 @@ class RemoteTiles:
     except (requests.RequestException, ValueError, KeyError, TypeError, RuntimeError):
       # requests exceptions contain the signed URL; keep it out of logs.
       raise OSError('Unable to fetch map tiles') from None
+
+  def _metadata(self) -> tuple[str, float]:
+    """Use comma's signed archive when available, otherwise official Protomaps.
+
+    Mi 8 devices without the comma navigation tile entitlement receive a 404
+    from the first endpoint.  The public fallback is the same Protomaps schema
+    consumed by the renderer and still benefits from the bounded disk cache.
+    """
+    try:
+      response = self.api.get(f'v1/{self.dongle_id}/nav/tiles', access_token=self.api.get_token(), timeout=10)
+      response.raise_for_status()
+      metadata = response.json()
+      return metadata['url'], float(metadata['expires'])
+    except (requests.RequestException, ValueError, KeyError, TypeError, RuntimeError):
+      response = self.session.get(PROTOMAPS_BUILDS_URL, timeout=10)
+      response.raise_for_status()
+      builds = response.json()
+      keys = [build['key'] for build in builds
+              if isinstance(build, dict) and re.fullmatch(r'\d{8}\.pmtiles', str(build.get('key', '')))]
+      if not keys:
+        raise ValueError('No Protomaps basemap build available') from None
+      return PROTOMAPS_ARCHIVE_URL.format(key=max(keys)), time.time() + PROTOMAPS_METADATA_TTL  # noqa: TID251
 
   def _store(self, offset: int, data: bytes):
     (self.cache / f'{offset}-{len(data)}').write_bytes(data)

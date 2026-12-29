@@ -2,7 +2,7 @@
 """
 sensord_imu_qmi.py - 小米8 IMU sensord (QMI → SLPI → ICM-20690 → cereal)
 
-替代 openpilot 原始 sensord.py, 通过 QMI 从 SLPI 读取 ICM-20690
+替代 openpilot 原始 sensord.py, 通过 QMI 从 SLPI 读取 ICM-20690 
 加速度计+陀螺仪数据, 发布 cereal accelerometer/gyroscope 消息.
 
 架构:
@@ -28,11 +28,10 @@ import select
 import sys
 import time
 import os
-import errno
 import signal
-import math
-import threading
 from pathlib import Path
+
+from openpilot.common.swaglog import cloudlog
 
 # ======== 常量 ========
 AF_MSM_IPC = 27
@@ -125,23 +124,26 @@ def pb_fields(data):
         tag, pos = pb_varint_decode(data, pos)
         field_num = tag >> 3
         wire_type = tag & 7
-
+        
         if wire_type == 0:
             val, pos = pb_varint_decode(data, pos)
             fields.append((field_num, 0, val))
         elif wire_type == 1:
-            if pos + 8 > len(data): break
+            if pos + 8 > len(data):
+                break
             val = struct.unpack('<Q', data[pos:pos+8])[0]
             pos += 8
             fields.append((field_num, 1, val))
         elif wire_type == 2:
             slen, pos = pb_varint_decode(data, pos)
-            if pos + slen > len(data): break
+            if pos + slen > len(data):
+                break
             val = data[pos:pos+slen]
             pos += slen
             fields.append((field_num, 2, val))
         elif wire_type == 5:
-            if pos + 4 > len(data): break
+            if pos + 4 > len(data):
+                break
             val = struct.unpack('<I', data[pos:pos+4])[0]
             pos += 4
             fields.append((field_num, 5, val))
@@ -193,13 +195,13 @@ libc = ctypes.CDLL("libc.so.6", use_errno=True)
 
 class SNSQMIClient:
     """SLPI 传感器 QMI 客户端"""
-
+    
     def __init__(self):
         self.sock = None
         self.node = 0
         self.port = 0
         self.txn_id = 0
-
+    
     def connect(self, max_retries=15, retry_delay=2.0):
         """连接到 SNS_CLIENT_SVC, 等待 SLPI DSP 就绪 (最多重试 max_retries 次)"""
         last_err = None
@@ -235,97 +237,98 @@ class SNSQMIClient:
                     print(f"[SNS] 连接失败 ({attempt+1}/{max_retries}): {e}, {retry_delay:.0f}s 后重试...")
                     time.sleep(retry_delay)
         raise RuntimeError(f"SNS_CLIENT_SVC 连接失败 (已重试 {max_retries} 次): {last_err}")
-
+    
     def _next_txn(self):
         self.txn_id = (self.txn_id + 1) & 0xFFFF
         return self.txn_id
-
+    
     def _send(self, pb_payload):
         """发送 QMI 消息"""
         txn = self._next_txn()
-
+        
         # QMI header
         qmi = bytearray()
         qmi.append(0x00)  # request
         qmi += struct.pack('<H', txn)
         qmi += struct.pack('<H', QMI_MSG_ID_REPORT)
-
+        
         # TLV 0x01
         tlv_data = struct.pack('<H', len(pb_payload)) + pb_payload
         qmi += struct.pack('<H', 1 + 2 + len(tlv_data))
         qmi.append(0x01)
         qmi += struct.pack('<H', len(tlv_data))
         qmi += tlv_data
-
+        
         addr = sockaddr_msm_ipc()
         addr.family = AF_MSM_IPC
         addr.address.addrtype = MSM_IPC_ADDR_ID
         addr.address.addr.port_addr.node_id = self.node
         addr.address.addr.port_addr.port_id = self.port
-
+        
         buf = ctypes.create_string_buffer(bytes(qmi))
         ret = libc.sendto(self.sock.fileno(), buf, len(qmi), 0,
                           ctypes.byref(addr), ctypes.sizeof(addr))
         if ret < 0:
             raise OSError(f"sendto failed: {os.strerror(ctypes.get_errno())}")
         return txn
-
+    
     def _recv(self, timeout_ms=100):
         """接收 QMI 消息, 返回 (type, msg_id, tlvs) 或 None"""
         ready = select.select([self.sock], [], [], timeout_ms / 1000.0)
         if not ready[0]:
             return None
-
+        
         rxbuf = ctypes.create_string_buffer(65536)
         from_addr = sockaddr_msm_ipc()
         fromlen = ctypes.c_int(ctypes.sizeof(from_addr))
-
+        
         n = libc.recvfrom(self.sock.fileno(), rxbuf, 65536, 0,
                           ctypes.byref(from_addr), ctypes.byref(fromlen))
         if n <= 0:
             return None
-
+        
         data = rxbuf.raw[:n]
         if n < 7:
             return None
-
+        
         msg_type = data[0]
         msg_id = struct.unpack('<H', data[3:5])[0]
-
+        
         # Parse TLVs
         tlvs = {}
         pos = 7
         while pos + 3 <= n:
             t = data[pos]
             l = struct.unpack('<H', data[pos+1:pos+3])[0]
-            if pos + 3 + l > n: break
+            if pos + 3 + l > n:
+                break
             tlvs[t] = data[pos+3:pos+3+l]
             pos += 3 + l
-
+        
         return (msg_type, msg_id, tlvs)
-
+    
     def _build_request(self, suid_low, suid_high, msg_id, payload_bytes=b''):
         """构建 sns_client_request_msg"""
         suid = pb_field_fixed64(1, suid_low) + pb_field_fixed64(2, suid_high)
         susp = pb_field_varint(1, 1) + pb_field_varint(2, 0)  # APSS, WAKEUP
         request = pb_field_bytes(2, payload_bytes) if payload_bytes else b''
-
+        
         msg = pb_field_bytes(1, suid)
         msg += pb_field_fixed32(2, msg_id)
         msg += pb_field_bytes(3, susp)
         msg += pb_field_bytes(4, request)
         return msg
-
+    
     def lookup_suid(self, data_type):
         """查询传感器 SUID"""
         suid_req = pb_field_string(1, data_type)
         pb = self._build_request(SUID_LOOKUP_LOW, SUID_LOOKUP_HIGH,
                                   SNS_SUID_MSGID_SNS_SUID_REQ, suid_req)
         self._send(pb)
-
+        
         # 等待 RESP + IND
-        deadline = time.time() + 5
-        while time.time() < deadline:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
             result = self._recv(500)
             if result is None:
                 continue
@@ -337,7 +340,7 @@ class SNSQMIClient:
                     pb_data = payload[2:2+pb_len]
                     return self._extract_suid(pb_data, data_type)
         return None, None
-
+    
     def _extract_suid(self, pb_data, data_type):
         """从 sns_suid_event 提取 SUID"""
         for f_num, wire, val in pb_fields(pb_data):
@@ -348,34 +351,36 @@ class SNSQMIClient:
                             if sf_num == 2 and sf_wire == 2:
                                 low = high = 0
                                 for uid_num, uid_wire, uid_val in pb_fields(sf_val):
-                                    if uid_num == 1 and uid_wire == 1: low = uid_val
-                                    if uid_num == 2 and uid_wire == 1: high = uid_val
+                                    if uid_num == 1 and uid_wire == 1:
+                                        low = uid_val
+                                    if uid_num == 2 and uid_wire == 1:
+                                        high = uid_val
                                 return low, high
         return None, None
-
+    
     def start_streaming(self, suid_low, suid_high, sample_rate=100.0):
         """启动传感器数据流"""
         # sns_std_sensor_config { sample_rate = float }
         config = pb_tag(1, 5) + struct.pack('<f', sample_rate)
-
+        
         # batch_period = 0 (不批处理)
         batch = pb_field_varint(1, 0)
         request = pb_field_bytes(1, batch) + pb_field_bytes(2, config)
-
+        
         # Build full request
         suid = pb_field_fixed64(1, suid_low) + pb_field_fixed64(2, suid_high)
         susp = pb_field_varint(1, 1) + pb_field_varint(2, 0)
-
+        
         msg = pb_field_bytes(1, suid)
         msg += pb_field_fixed32(2, SNS_STD_SENSOR_MSGID_CONFIG)
         msg += pb_field_bytes(3, susp)
         msg += pb_field_bytes(4, request)
-
+        
         self._send(msg)
-
+        
         # 等待 RESP
-        deadline = time.time() + 3
-        while time.time() < deadline:
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
             result = self._recv(500)
             if result and result[0] == 2:  # RESP
                 if 0x02 in result[2]:
@@ -383,26 +388,26 @@ class SNSQMIClient:
                     if len(r) >= 2 and struct.unpack('<H', r[0:2])[0] == 0:
                         return True
         return False
-
+    
     def recv_sensor_event(self, timeout_ms=50):
         """接收传感器数据事件, 返回 (suid_low, suid_high, msg_id, timestamp, samples, status) 或 None"""
         result = self._recv(timeout_ms)
         if result is None:
             return None
-
+        
         msg_type, qmi_msg_id, tlvs = result
         if msg_type != 4 or 0x02 not in tlvs:  # Not IND
             return None
-
+        
         payload = tlvs[0x02]
         if len(payload) < 2:
             return None
-
+        
         pb_len = struct.unpack('<H', payload[0:2])[0]
         pb_data = payload[2:2+pb_len]
-
+        
         return self._parse_sensor_event(pb_data)
-
+    
     def _parse_sensor_event(self, pb_data):
         """
         解析 sns_client_event_msg → 提取传感器数据
@@ -411,19 +416,21 @@ class SNSQMIClient:
         """
         suid_low = suid_high = 0
         events = []
-
+        
         for f_num, wire, val in pb_fields(pb_data):
             if f_num == 1 and wire == 2:  # suid submessage
                 for uid_num, uid_wire, uid_val in pb_fields(val):
-                    if uid_num == 1 and uid_wire == 1: suid_low = uid_val
-                    if uid_num == 2 and uid_wire == 1: suid_high = uid_val
-
+                    if uid_num == 1 and uid_wire == 1:
+                        suid_low = uid_val
+                    if uid_num == 2 and uid_wire == 1:
+                        suid_high = uid_val
+            
             elif f_num == 2 and wire == 2:  # event submessage
                 msg_id = 0
                 timestamp = 0
                 samples = []
                 status = 0
-
+                
                 for ef_num, ef_wire, ef_val in pb_fields(val):
                     if ef_num == 1 and ef_wire == 5:  # msg_id (fixed32)
                         msg_id = ef_val
@@ -436,11 +443,11 @@ class SNSQMIClient:
                                 samples.append(struct.unpack('<f', struct.pack('<I', sf_val))[0])
                             elif sf_num == 2 and sf_wire == 0:  # status
                                 status = sf_val
-
+                
                 events.append((msg_id, timestamp, samples, status))
-
+        
         return (suid_low, suid_high, events)
-
+    
     def close(self):
         if self.sock:
             self.sock.close()
@@ -490,6 +497,18 @@ def qtimer_to_boottime_ns(ticks):
     return qtimer_ns - _qtimer_boot_offset
 
 
+def reset_qtimer_calibration():
+    """Forget the QTimer/boottime mapping before opening a new QMI session.
+
+    The SLPI subsystem can restart without the Linux boottime clock restarting.
+    Its sensor QTimer then begins from a new epoch. Reusing the offset from the
+    dead session makes every valid sample look older than MAX_SENSOR_AGE_NS,
+    causing the watchdog to tear down each replacement session forever.
+    """
+    global _qtimer_boot_offset
+    _qtimer_boot_offset = None
+
+
 def drain_sensor_results(client, first_result, max_packets=MAX_QMI_DRAIN_PACKETS):
     """Drain queued QMI indications without waiting."""
     results = [first_result]
@@ -532,20 +551,51 @@ def signal_handler(sig, frame):
     running = False
     print("\n[sensord] 收到信号, 停止中...")
 
-def run_sensord(sample_rate=100.0, test_mode=False):
+def create_sensor_publisher():
+    """Create msgq publishers as comma, then restore the caller's IDs.
+
+    The publisher is intentionally owned by the outer recovery loop and reused
+    across QMI sessions. Rebinding the same services during every SLPI restart
+    can briefly leave subscribers without an endpoint or fail with a duplicate
+    publisher while the previous Python object is being destroyed.
+    """
+    from openpilot.cereal import messaging, log
+    import pwd
+
+    original_euid = os.geteuid()
+    original_egid = os.getegid()
+    comma = pwd.getpwnam('comma')
+    try:
+        os.setegid(comma.pw_gid)
+        os.seteuid(comma.pw_uid)
+        pm = messaging.PubMaster(['accelerometer', 'gyroscope'])
+    finally:
+        if os.geteuid() != original_euid:
+            os.seteuid(original_euid)
+        if os.getegid() != original_egid:
+            os.setegid(original_egid)
+    return pm, messaging, log
+
+
+def run_sensord(sample_rate=100.0, test_mode=False, publisher=None, session_number=1):
     """运行 sensord, 读取 IMU 数据并发布 cereal 消息"""
     global running
-
+    
     signal.signal(signal.SIGINT, signal_handler)
     signal.signal(signal.SIGTERM, signal_handler)
 
-    print(f"[sensord] 小米8 IMU QMI 桥接 (ICM-20690 via SLPI)")
+    # A reconnect can follow an SLPI subsystem restart, which changes the
+    # sensor timer epoch while CLOCK_MONOTONIC keeps running. Calibrate every
+    # QMI session independently so fresh samples are not rejected as stale.
+    reset_qtimer_calibration()
+    
+    print("[sensord] 小米8 IMU QMI 桥接 (ICM-20690 via SLPI)")
     print(f"[sensord] 采样率: {sample_rate} Hz, 测试模式: {test_mode}")
-
+    
     # 连接 QMI
     client = SNSQMIClient()
     client.connect()
-
+    
     # 验证 SUID
     print("[sensord] 验证加速度计 SUID...")
     a_low, a_high = client.lookup_suid("accel")
@@ -553,52 +603,46 @@ def run_sensord(sample_rate=100.0, test_mode=False):
         print("[sensord] ❌ 加速度计 SUID 未找到!")
         return 1
     print(f"[sensord] ✅ accel SUID: 0x{a_low:016x}:0x{a_high:016x}")
-
+    
     # 需要新连接来查询 gyro (每个连接只处理一个请求)
     client.close()
     client = SNSQMIClient()
     client.connect()
-
+    
     print("[sensord] 验证陀螺仪 SUID...")
     g_low, g_high = client.lookup_suid("gyro")
     if g_low is None:
         print("[sensord] ❌ 陀螺仪 SUID 未找到!")
         return 1
     print(f"[sensord] ✅ gyro SUID: 0x{g_low:016x}:0x{g_high:016x}")
-
+    
     # 重新连接, 启动两个传感器流
     client.close()
     client = SNSQMIClient()
     client.connect()
-
+    
     print(f"[sensord] 启动加速度计流 ({sample_rate} Hz)...")
     if not client.start_streaming(a_low, a_high, sample_rate):
         print("[sensord] ❌ 加速度计启动失败!")
         return 1
     print("[sensord] ✅ 加速度计已启动")
-
+    
     # 陀螺仪用同一个连接
     print(f"[sensord] 启动陀螺仪流 ({sample_rate} Hz)...")
     if not client.start_streaming(g_low, g_high, sample_rate):
         print("[sensord] ⚠️ 陀螺仪启动失败, 尝试继续...")
     else:
         print("[sensord] ✅ 陀螺仪已启动")
-
+    
     # cereal 初始化 (只在非测试模式)
     pm = None
     messaging = None
     log = None
     if not test_mode:
         try:
-            from openpilot.cereal import messaging, log
-            # Keep the already-open QMI socket, then publish as the regular
-            # openpilot user. Android's security policy denies the sudo
-            # process access to msgq files once normal daemons create them.
-            import pwd
-            comma = pwd.getpwnam('comma')
-            os.setegid(comma.pw_gid)
-            os.seteuid(comma.pw_uid)
-            pm = messaging.PubMaster(['accelerometer', 'gyroscope'])
+            if publisher is None:
+                publisher = create_sensor_publisher()
+            pm, messaging, log = publisher
             print("[sensord] ✅ cereal PubMaster 已创建")
         except Exception as e:
             # Publishing IMU only to stdout would make locationd silently run
@@ -607,14 +651,15 @@ def run_sensord(sample_rate=100.0, test_mode=False):
             print(f"[sensord] ❌ cereal PubMaster 创建失败: {type(e).__name__}: {e}")
             client.close()
             return 2
-
+    
     # 数据接收循环
     accel_count = 0
     gyro_count = 0
     stale_count = 0
-    start_time = time.time()
+    stream_ready_logged = False
+    start_time = time.monotonic()
     last_print = start_time
-
+    
     print("[sensord] 开始接收数据...")
 
     # Give both subscriptions a full timeout window to deliver their first
@@ -625,7 +670,7 @@ def run_sensord(sample_rate=100.0, test_mode=False):
         "accelerometer": stream_start_ns,
         "gyroscope": stream_start_ns,
     }
-
+    
     while running:
         result = client.recv_sensor_event(timeout_ms=20)
         events = {}
@@ -633,7 +678,7 @@ def run_sensord(sample_rate=100.0, test_mode=False):
             queued_results = drain_sensor_results(client, result)
             events = newest_sensor_events(queued_results)
 
-        for (suid_low, suid_high), (timestamp_ticks, samples, status) in sorted(
+        for (_suid_low, suid_high), (timestamp_ticks, samples, _status) in sorted(
                 events.items(), key=lambda item: item[1][0]):
             ts_ns = qtimer_to_boottime_ns(timestamp_ticks)
             age_ns = time.monotonic_ns() - ts_ns
@@ -641,11 +686,11 @@ def run_sensord(sample_rate=100.0, test_mode=False):
                 stale_count += 1
                 continue
             x, y, z = samples[0], samples[1], samples[2]
-
+            
             # 判断是加速度计还是陀螺仪
             is_accel = (suid_high == a_high)
             is_gyro = (suid_high == g_high)
-
+            
             if is_accel:
                 last_fresh_event_ns["accelerometer"] = time.monotonic_ns()
                 accel_count += 1
@@ -656,13 +701,15 @@ def run_sensord(sample_rate=100.0, test_mode=False):
                         # locationd 内部: meas=[-v[2],-v[1],-v[0]], KF期望静止时 meas[2]=-9.81
                         # v[0]=+9.81(上), v[1]=左, v[2]=前 | SLPI_X(开机键)朝上, -SLPI_Z(朝屏)取反=前
                         acc = msg.accelerometer.init('acceleration')
-                        acc.v = [x, y, z]   # 2026-07-25修: 原[x,y,-z]前轴符号反(翻Z). 车载重力实测+预测验证两次全中: SLPI_X竖直(down=-X), SLPI_Z=摄像头轴(forward=-Z) → [x,y,z]才对
+                        # 2026-07-25: vehicle gravity and prediction tests confirm
+                        # SLPI_X is vertical (-X down), SLPI_Z is camera-axis (-Z forward).
+                        acc.v = [x, y, z]
                         msg.accelerometer.source = log.SensorEventData.SensorSource.lsm6ds3
                         pm.send('accelerometer', msg)
                     except Exception as e:
                         if accel_count <= 3:
                             print(f"[sensord] cereal 发送错误: {e}")
-
+                
             elif is_gyro:
                 last_fresh_event_ns["gyroscope"] = time.monotonic_ns()
                 gyro_count += 1
@@ -680,31 +727,41 @@ def run_sensord(sample_rate=100.0, test_mode=False):
                         if gyro_count <= 3:
                             print(f"[sensord] cereal 发送错误: {e}")
 
+            if not test_mode and not stream_ready_logged and accel_count > 0 and gyro_count > 0:
+                cloudlog.event(
+                    "sensord_qmi_stream_ready",
+                    session_number=session_number,
+                    startup_latency_ms=round((time.monotonic_ns() - stream_start_ns) / 1e6, 1),
+                    stale_samples=stale_count,
+                )
+                stream_ready_logged = True
+            
             # 测试模式打印
-            now = time.time()
+            now = time.monotonic()
             if test_mode and now - last_print >= 1.0:
                 elapsed = now - start_time
                 a_rate = accel_count / elapsed if elapsed > 0 else 0
                 g_rate = gyro_count / elapsed if elapsed > 0 else 0
-
+                
                 sensor_name = "ACCEL" if is_accel else "GYRO " if is_gyro else "???  "
-                print(f"[{elapsed:.1f}s] {sensor_name} x={x:8.4f} y={y:8.4f} z={z:8.4f} "
-                      f"| rates: accel={a_rate:.1f}Hz gyro={g_rate:.1f}Hz "
-                      f"(total: {accel_count}+{gyro_count}, stale={stale_count})")
+                sensor_output = f"[{elapsed:.1f}s] {sensor_name} x={x:8.4f} y={y:8.4f} z={z:8.4f} "
+                sensor_output += f"| rates: accel={a_rate:.1f}Hz gyro={g_rate:.1f}Hz "
+                sensor_output += f"(total: {accel_count}+{gyro_count}, stale={stale_count})"
+                print(sensor_output)
                 last_print = now
 
         stalled = stalled_sensor_streams(last_fresh_event_ns, time.monotonic_ns())
         if stalled:
-            print(f"[sensord] QMI sensor stream stalled: {', '.join(stalled)}; restarting session", flush=True)
+            cloudlog.error(f"sensord_qmi.stream_stalled streams={','.join(stalled)}")
             client.close()
             return SENSOR_STREAM_STALLED
-
-    elapsed = time.time() - start_time
+    
+    elapsed = time.monotonic() - start_time
     print(f"\n[sensord] 停止. 运行时间: {elapsed:.1f}s")
     print(f"[sensord] 加速度计: {accel_count} 读数 ({accel_count/elapsed:.1f} Hz)")
     print(f"[sensord] 陀螺仪:   {gyro_count} 读数 ({gyro_count/elapsed:.1f} Hz)")
     print(f"[sensord] 丢弃过期QMI读数: {stale_count}")
-
+    
     client.close()
     return 0
 
@@ -719,6 +776,48 @@ def main():
         # accidentally mix modules.
         os.execvp('sudo', ['sudo', '-E', sys.executable, os.path.abspath(__file__), '--root'])
     run_sensord_as_root()
+
+
+def run_sensord_recovery_loop(publisher_factory=create_sensor_publisher,
+                              run_once=run_sensord, sleep_fn=time.sleep):
+    """Recover QMI sessions while keeping the cereal publisher stable."""
+    initial_delay = 2.0
+    max_delay = 15.0
+    delay = initial_delay
+    attempt = 0
+    publisher = None
+
+    # Manager owns the process lifecycle. Do not turn a recoverable SLPI/QMI
+    # outage into a permanent loss of IMU data after an arbitrary retry cap.
+    while running:
+        attempt += 1
+        ret = 1
+        retry_delay = delay
+        try:
+            if publisher is None:
+                publisher = publisher_factory()
+                cloudlog.info("sensord_qmi.publisher_ready")
+
+            ret = run_once(sample_rate=100.0, test_mode=False, publisher=publisher, session_number=attempt)
+            if ret == 0:
+                return 0
+
+            retry_delay = SENSOR_STREAM_RESTART_DELAY_S if ret == SENSOR_STREAM_STALLED else delay
+            cloudlog.error(
+                f"sensord_qmi.run_failed return_code={ret} recovery_attempt={attempt} retry_delay={retry_delay:.1f}"
+            )
+        except Exception:
+            cloudlog.exception(
+                f"sensord_qmi.recovery_exception recovery_attempt={attempt} retry_delay={retry_delay:.1f}"
+            )
+
+        if not running:
+            break
+        sleep_fn(retry_delay)
+        delay = initial_delay if ret == SENSOR_STREAM_STALLED else min(delay * 1.5, max_delay)
+
+    cloudlog.info("sensord_qmi.manager_stop")
+    return 0
 
 
 def run_sensord_as_root():
@@ -737,55 +836,19 @@ def run_sensord_as_root():
     if repo_root not in sys.path:
         sys.path.insert(0, repo_root)
 
-    MAX_RETRIES = 30      # 最多重试 30 次 (覆盖 ~5 分钟启动窗口)
-    INITIAL_DELAY = 2.0   # 初始等待 2s
-    MAX_DELAY = 15.0      # 最大等待 15s
+    cloudlog.bind(daemon="sensord")
 
-    delay = INITIAL_DELAY
-    previous_ret = None
-    for attempt in range(MAX_RETRIES):
-        # Keep the existing msgq endpoints during an in-drive QMI reconnect so
-        # subscribers do not have to rediscover them. If that reconnect fails
-        # for another reason, the next normal retry performs the old cleanup.
-        if previous_ret != SENSOR_STREAM_STALLED:
-            for f in glob.glob('/dev/shm/accelerometer*') + glob.glob('/dev/shm/gyroscope*'):
-                try:
-                    os.remove(f)
-                    print(f'[sensord] Removed old shm: {f}')
-                except OSError:
-                    pass
-
-        os.umask(0o000)
-
-        ret = 1
+    # Remove abandoned queues once before creating the long-lived publisher.
+    # Never unlink active endpoints between in-drive QMI recovery attempts.
+    for f in glob.glob('/dev/shm/accelerometer*') + glob.glob('/dev/shm/gyroscope*'):
         try:
-            ret = run_sensord(sample_rate=100.0, test_mode=False)
-            if ret == 0:
-                return  # 正常退出
-            # run_sensord 返回非零 = 初始化失败 (SUID/streaming)
-            retry_delay = SENSOR_STREAM_RESTART_DELAY_S if ret == SENSOR_STREAM_STALLED else delay
-            print(f"[sensord] run_sensord 返回 {ret} (尝试 {attempt+1}/{MAX_RETRIES}), {retry_delay:.1f}s 后重试...")
-        except Exception as e:
-            print(f"[sensord] 异常 (尝试 {attempt+1}/{MAX_RETRIES}): {e}, {delay:.0f}s 后重试...")
-        finally:
-            # run_sensord lowers only the effective IDs after opening QMI.
-            # Restore them before a retry needs to create a fresh AF_MSM_IPC
-            # socket or clean up shared-memory queues.
-            if os.geteuid() != 0:
-                os.seteuid(0)
-            if os.getegid() != 0:
-                os.setegid(0)
+            os.remove(f)
+            cloudlog.info(f"sensord_qmi.removed_stale_queue path={f}")
+        except OSError:
+            pass
 
-        retry_delay = SENSOR_STREAM_RESTART_DELAY_S if ret == SENSOR_STREAM_STALLED else delay
-        time.sleep(retry_delay)
-        if ret == SENSOR_STREAM_STALLED:
-            delay = INITIAL_DELAY
-        else:
-            delay = min(delay * 1.5, MAX_DELAY)
-        previous_ret = ret
-
-    print(f"[sensord] 达到最大重试次数 ({MAX_RETRIES}), 退出")
-    sys.exit(1)
+    os.umask(0o000)
+    return run_sensord_recovery_loop()
 
 
 if __name__ == '__main__':

@@ -194,6 +194,78 @@ def extract_strings(files: list[str], basedir: str) -> list[POEntry]:
   """Extract tr/trn/tr_noop calls from Python source files."""
   seen: dict[str, POEntry] = {}
 
+  alert_calls = {
+    'Alert', 'NoEntryAlert', 'SoftDisableAlert', 'UserSoftDisableAlert',
+    'ImmediateDisableAlert', 'NormalPermanentAlert', 'StartupAlert',
+    'soft_disable_alert', 'user_soft_disable_alert', 'wrong_car_mode_alert',
+  }
+  alert_text_variables = {
+    'alert_1_str', 'angles', 'first_word', 'message', 'msg', 'text', 'title', 'vals',
+  }
+
+  def joined_string_template(node: ast.JoinedStr) -> str:
+    parts: list[str] = []
+    for value in node.values:
+      if isinstance(value, ast.Constant) and isinstance(value.value, str):
+        parts.append(value.value)
+      elif isinstance(value, ast.FormattedValue):
+        spec = ""
+        if isinstance(value.format_spec, ast.JoinedStr):
+          spec = joined_string_template(value.format_spec)
+        parts.append("{" + (f":{spec}" if spec else "") + "}")
+    return ''.join(parts)
+
+  assignments: dict[str, list[ast.AST]] = {}
+
+  def message_templates(node: ast.AST, resolving: frozenset[str] = frozenset()):
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+      yield node.value
+    elif isinstance(node, ast.JoinedStr):
+      yield joined_string_template(node)
+    elif isinstance(node, ast.IfExp):
+      yield from message_templates(node.body)
+      yield from message_templates(node.orelse)
+    elif isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+      for element in node.elts:
+        yield from message_templates(element, resolving)
+    elif isinstance(node, ast.Dict):
+      for value in node.values:
+        yield from message_templates(value, resolving)
+    elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+      left = list(message_templates(node.left, resolving))
+      right = list(message_templates(node.right, resolving))
+      if len(left) == 1 and len(right) == 1:
+        yield left[0] + right[0]
+    elif isinstance(node, ast.Name) and node.id not in resolving:
+      for value in assignments.get(node.id, []):
+        yield from message_templates(value, resolving | {node.id})
+    elif isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
+      key = node.slice.value if isinstance(node.slice, ast.Constant) else None
+      if key is None:
+        return
+      name = node.value.id
+      if name in resolving:
+        return
+      for value in assignments.get(name, []):
+        if not isinstance(value, ast.Dict):
+          continue
+        for dict_key, dict_value in zip(value.keys, value.values, strict=True):
+          if isinstance(dict_key, ast.Constant) and dict_key.value == key:
+            yield from message_templates(dict_value, resolving | {name})
+
+  def add_entry(msgid: str, ref: str, flagged: bool = False) -> None:
+    if not msgid:
+      return
+    if msgid in seen:
+      if ref not in seen[msgid].source_refs:
+        seen[msgid].source_refs.append(ref)
+      return
+    seen[msgid] = POEntry(
+      msgid=msgid,
+      source_refs=[ref],
+      flags=['python-format'] if flagged else [],
+    )
+
   for filepath in files:
     full = os.path.join(basedir, filepath)
     with open(full, encoding='utf-8') as f:
@@ -203,7 +275,29 @@ def extract_strings(files: list[str], basedir: str) -> list[POEntry]:
     except SyntaxError:
       continue
 
+    assignments = {}
+    for assignment in ast.walk(tree):
+      if isinstance(assignment, ast.Assign):
+        targets = assignment.targets
+        value = assignment.value
+      elif isinstance(assignment, ast.AnnAssign):
+        targets = [assignment.target]
+        value = assignment.value
+      else:
+        continue
+      for target in targets:
+        if isinstance(target, ast.Name):
+          assignments.setdefault(target.id, []).append(value)
+
     for node in ast.walk(tree):
+      if filepath.endswith(("/events.py", "/events_base.py")) and isinstance(node, (ast.Assign, ast.AnnAssign)):
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        names = {target.id for target in targets if isinstance(target, ast.Name)}
+        if names & alert_text_variables:
+          ref = f'{filepath}:{node.lineno}'
+          for msgid in message_templates(node.value):
+            add_entry(msgid, ref, flagged='{' in msgid)
+
       if not isinstance(node, ast.Call):
         continue
 
@@ -215,22 +309,24 @@ def extract_strings(files: list[str], basedir: str) -> list[POEntry]:
       else:
         continue
 
-      if name not in ('tr', 'trn', 'tr_noop'):
+      if name not in ('tr', 'trf', 'trn', 'tr_noop'):
+        if name not in alert_calls:
+          continue
+
+        ref = f'{filepath}:{node.lineno}'
+        for value in (*node.args, *(keyword.value for keyword in node.keywords)):
+          for msgid in message_templates(value):
+            add_entry(msgid, ref, flagged='{' in msgid)
         continue
 
       ref = f'{filepath}:{node.lineno}'
-      is_flagged = name in ('tr', 'trn')
+      is_flagged = name in ('tr', 'trf', 'trn')
 
-      if name in ('tr', 'tr_noop'):
-        if not node.args or not isinstance(node.args[0], ast.Constant) or not isinstance(node.args[0].value, str):
+      if name in ('tr', 'trf', 'tr_noop'):
+        if not node.args:
           continue
-        msgid = node.args[0].value
-        if msgid in seen:
-          if ref not in seen[msgid].source_refs:
-            seen[msgid].source_refs.append(ref)
-        else:
-          flags = ['python-format'] if is_flagged else []
-          seen[msgid] = POEntry(msgid=msgid, source_refs=[ref], flags=flags)
+        for msgid in message_templates(node.args[0]):
+          add_entry(msgid, ref, flagged=is_flagged or '{' in msgid)
 
       elif name == 'trn':
         if len(node.args) < 2:
@@ -292,6 +388,7 @@ PLURAL_FORMS: dict[str, str] = {
   'zh-CHS': 'nplurals=1; plural=0;',
   'ko': 'nplurals=1; plural=0;',
   'ja': 'nplurals=1; plural=0;',
+  'vi': 'nplurals=1; plural=0;',
 }
 
 

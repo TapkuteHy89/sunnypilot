@@ -89,11 +89,18 @@ class TestBaicMadsSession(unittest.TestCase):
     self.assertFalse(mads.active)
     self.assertFalse(selfdrive.events.has(EventName.pcmEnable))
 
-  def test_baic_acc_available_stage_does_not_enable_lateral(self):
+  def test_baic_main_cruise_edge_enables_lateral_when_allowed(self):
     mads, selfdrive = make_mads()
     selfdrive.CS_prev = make_car_state(False, False)
     standby = make_car_state(True, False)
     mads.update(standby)
+    self.assertTrue(mads.active)
+    self.assertTrue(selfdrive.events_sp.has(EventNameSP.lkasEnable))
+
+  def test_baic_main_cruise_edge_is_ignored_when_disabled(self):
+    mads, selfdrive = make_mads(main_cruise_allowed=False)
+    selfdrive.CS_prev = make_car_state(False, False)
+    mads.update(make_car_state(True, False))
     self.assertFalse(mads.active)
     self.assertFalse(selfdrive.events_sp.has(EventNameSP.lkasEnable))
 
@@ -175,17 +182,17 @@ class TestBaicMadsSession(unittest.TestCase):
     self.assertFalse(mads.active)
     self.assertTrue(selfdrive.events_sp.has(EventNameSP.lkasDisable))
 
-  def test_baic_lka_press_is_ignored(self):
+  def test_baic_lka_press_toggles_lateral_independently(self):
     mads, selfdrive = make_mads(main_cruise_allowed=False)
     selfdrive.CS_prev = make_car_state(True, False)
     lka_press = [{"type": ButtonType.lkas, "pressed": True}]
 
     mads.update(make_car_state(True, False, lka_press))
 
-    self.assertEqual(mads.state_machine.state, State.disabled)
-    self.assertFalse(mads.enabled)
-    self.assertFalse(mads.active)
-    self.assertFalse(selfdrive.events_sp.has(EventNameSP.lkasEnable))
+    self.assertEqual(mads.state_machine.state, State.enabled)
+    self.assertTrue(mads.enabled)
+    self.assertTrue(mads.active)
+    self.assertTrue(selfdrive.events_sp.has(EventNameSP.lkasEnable))
 
   def test_lka_off_edge_cannot_reenable_after_safety_disengagement(self):
     mads, selfdrive = make_mads(main_cruise_allowed=False)
@@ -198,17 +205,43 @@ class TestBaicMadsSession(unittest.TestCase):
     self.assertFalse(mads.active)
     self.assertFalse(selfdrive.events_sp.has(EventNameSP.lkasEnable))
 
-  def test_baic_lka_edges_never_change_mads(self):
+  def test_baic_lka_release_does_not_double_toggle_mads(self):
     mads, selfdrive = make_mads(main_cruise_allowed=False)
     selfdrive.CS_prev = make_car_state(True, False)
 
     mads.update(make_car_state(True, False, [{"type": ButtonType.lkas, "pressed": True}]))
-    self.assertFalse(mads.active)
+    self.assertTrue(mads.active)
 
     clear_events(selfdrive)
     selfdrive.CS_prev = make_car_state(True, False)
     mads.update(make_car_state(True, False, [{"type": ButtonType.lkas, "pressed": False}]))
+    self.assertTrue(mads.active)
+    self.assertFalse(selfdrive.events_sp.has(EventNameSP.lkasDisable))
+
+  def test_baic_cancel_stalk_disengages_lateral(self):
+    mads, selfdrive = make_mads()
+    mads.state_machine.state = State.enabled
+    mads.enabled = mads.active = True
+    selfdrive.enabled = False
+    selfdrive.enabled_prev = True
+    selfdrive.CS_prev = make_car_state(True, True)
+
+    mads.update(make_car_state(True, False, [{"type": ButtonType.cancel, "pressed": True}], v_ego=10.0))
+
     self.assertFalse(mads.active)
+    self.assertEqual(mads.state_machine.state, State.disabled)
+    self.assertTrue(selfdrive.events_sp.has(EventNameSP.lkasDisable))
+    self.assertTrue(selfdrive.events_sp.has(EventNameSP.manualLongitudinalRequired))
+
+  def test_non_baic_cancel_keeps_upstream_lateral_behavior(self):
+    mads, selfdrive = make_mads(brand="hyundai")
+    mads.state_machine.state = State.enabled
+    mads.enabled = mads.active = True
+    selfdrive.CS_prev = make_car_state(True, False)
+
+    mads.update(make_car_state(True, False, [{"type": ButtonType.cancel, "pressed": True}], v_ego=10.0))
+
+    self.assertTrue(mads.active)
     self.assertFalse(selfdrive.events_sp.has(EventNameSP.lkasDisable))
 
   def test_all_brands_follow_same_cruise_availability_path(self):

@@ -7,7 +7,7 @@ See the LICENSE.md file in the root directory for more details.
 
 from openpilot.cereal import log, custom
 
-from opendbc.car import structs
+from opendbc.car import DT_CTRL, structs
 from opendbc.car.hyundai.values import HyundaiFlags
 from openpilot.common.params import Params
 from openpilot.sunnypilot.mads.helpers import MadsSteeringModeOnBrake, read_steering_mode_param, MADS_NO_ACC_MAIN_BUTTON
@@ -22,6 +22,8 @@ SafetyModel = structs.CarParams.SafetyModel
 
 SET_SPEED_BUTTONS = (ButtonType.accelCruise, ButtonType.resumeCruise, ButtonType.decelCruise, ButtonType.setCruise)
 IGNORED_SAFETY_MODES = (SafetyModel.silent, SafetyModel.noOutput)
+BAIC_CANCEL_HOLD_SECONDS = 0.3
+BAIC_CANCEL_HOLD_FRAMES = round(BAIC_CANCEL_HOLD_SECONDS / DT_CTRL)
 
 
 class ModularAssistiveDrivingSystem:
@@ -34,6 +36,9 @@ class ModularAssistiveDrivingSystem:
     self.active = False
     self.available = False
     self.lateral_mismatch_counter = 0
+    self.baic_cancel_pressed = False
+    self.baic_cancel_hold_frames = 0
+    self.baic_cancel_hold_triggered = False
     self.allow_always = False
     self.no_main_cruise = False
     self.selfdrive = selfdrive
@@ -115,7 +120,8 @@ class ModularAssistiveDrivingSystem:
     # 1 km/h steering floor. An armed LKA session at a standstill is therefore
     # not a controls mismatch; start monitoring once the car can actuate.
     below_lateral_speed = CS is not None and self.CP.brand == "baic" and CS.vEgo < self.CP.minSteerSpeed
-    if not self.active or self.selfdrive.enabled or below_lateral_speed:
+    outside_lateral_gear = CS is not None and self.CP.brand == "baic" and CS.gearShifter != GearShifter.drive
+    if not self.active or self.selfdrive.enabled or below_lateral_speed or outside_lateral_gear:
       self.lateral_mismatch_counter = 0
     elif any(not ps.controlsAllowedLateral for ps in self.selfdrive.sm['pandaStates']
              if ps.safetyModel not in IGNORED_SAFETY_MODES):
@@ -171,19 +177,24 @@ class ModularAssistiveDrivingSystem:
         self.events.remove(EventName.buttonEnable)
     else:
       if self.main_enabled_toggle:
-        # BAIC uses cruise availability for the first ACC stage (OEM
-        # longitudinal only). Do not arm MADS from that edge; pcmEnable on the
-        # active ACC stage owns the combined longitudinal+lateral engagement.
-        if self.CP.brand != "baic" and CS.cruiseState.available and not self.selfdrive.CS_prev.cruiseState.available:
+        if CS.cruiseState.available and not self.selfdrive.CS_prev.cruiseState.available:
           self.events_sp.add(EventNameSP.lkasEnable)
 
+    full_cancel = False
     for be in CS.buttonEvents:
+      if self.CP.brand == "baic" and be.type == ButtonType.cancelFull and be.pressed:
+        full_cancel = True
+        self.baic_cancel_hold_triggered = True
       if be.type == ButtonType.cancel:
         if not self.selfdrive.enabled and self.selfdrive.enabled_prev:
           self.events_sp.add(EventNameSP.manualLongitudinalRequired)
-      # The BAIC X7 LKA switch belongs exclusively to the stock MPC2. It must
-      # never toggle MADS or openpilot lateral control.
-      if be.type == ButtonType.lkas and self.CP.brand != "baic" and be.pressed and (CS.cruiseState.available or self.allow_always):
+        if self.CP.brand == "baic":
+          self.baic_cancel_pressed = be.pressed
+          self.baic_cancel_hold_frames = 0
+          self.baic_cancel_hold_triggered = False
+      # The BAIC LKA switch belongs to the factory camera. Ignore even a
+      # legacy or replayed button event so it cannot change host engagement.
+      if self.CP.brand != "baic" and be.type == ButtonType.lkas and be.pressed and (CS.cruiseState.available or self.allow_always):
         if self.enabled:
           if self.selfdrive.enabled:
             self.events_sp.add(EventNameSP.manualSteeringRequired)
@@ -191,6 +202,15 @@ class ModularAssistiveDrivingSystem:
             self.events_sp.add(EventNameSP.lkasDisable)
         else:
           self.events_sp.add(EventNameSP.lkasEnable)
+
+    # A corroborated stalk tap cancels both axes. Preserve the hold as a fallback
+    # when the OEM signals are ambiguous; route 1c8 had short unsolicited pulses.
+    if self.CP.brand == "baic" and self.baic_cancel_pressed:
+      self.baic_cancel_hold_frames += 1
+      if (self.enabled and not self.baic_cancel_hold_triggered and
+          self.baic_cancel_hold_frames >= BAIC_CANCEL_HOLD_FRAMES):
+        full_cancel = True
+        self.baic_cancel_hold_triggered = True
 
     # Brake disengages ACC while cruise main remains available. MADS owns
     # lateral through that transition according to steering_mode_on_brake;
@@ -216,6 +236,14 @@ class ModularAssistiveDrivingSystem:
 
     if self.lateral_mismatch_counter >= 200:
       self.events_sp.add(EventNameSP.controlsMismatchLateral)
+
+    if full_cancel:
+      # Cancel wins even if a pause or an enable event was added in this tick.
+      self.events_sp.remove(EventNameSP.lkasEnable)
+      self.events_sp.remove(EventNameSP.silentLkasEnable)
+      self.events_sp.remove(EventNameSP.silentLkasDisable)
+      if self.enabled:
+        self.events_sp.add(EventNameSP.lkasDisable)
 
     self.events.remove(EventName.pcmDisable)
     self.events.remove(EventName.buttonCancel)

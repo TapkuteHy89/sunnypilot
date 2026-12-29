@@ -30,6 +30,24 @@ class CameraConfig:
     # aka 'K_inv' aka view_frame_from_camera_frame
     return np.linalg.inv(self.intrinsics)
 
+
+UPSTREAM_NARROW_ROAD_VIEW_ZOOM = 1.1
+UPSTREAM_WIDE_ROAD_VIEW_ZOOM = 2.0
+MI8_WIDE_ROAD_VIEW_ZOOM = 1.05
+MI8_WIDE_FOCAL_THRESHOLD = 1000.0
+MI8_WIDE_CAMERA_SIZE = (1920, 1080)
+
+
+def get_road_camera_view_zoom(camera: CameraConfig, is_wide_camera: bool) -> float:
+  """Keep sunnypilot's fisheye framing while preserving the Mi 8 wide FOV."""
+  if not is_wide_camera:
+    return UPSTREAM_NARROW_ROAD_VIEW_ZOOM
+  # Sunnypilot's 2x wide zoom targets the 567 px automotive fisheye. The Mi 8
+  # IMX363 is a much narrower 1585.7 px phone camera; cropping it 2x leaves a
+  # narrower view than the tele camera and magnifies its binned pixels.
+  is_mi8_wide = camera.size == MI8_WIDE_CAMERA_SIZE and camera.focal_length >= MI8_WIDE_FOCAL_THRESHOLD
+  return MI8_WIDE_ROAD_VIEW_ZOOM if is_mi8_wide else UPSTREAM_WIDE_ROAD_VIEW_ZOOM
+
 @dataclass(frozen=True)
 class _NoneCameraConfig(CameraConfig):
   width: int = 0
@@ -49,6 +67,7 @@ class DeviceCameraConfig:
 
 _ar_ox_fisheye = CameraConfig(1928, 1208, 567.0)  # focal length probably wrong? magnification is not consistent across frame
 _os_fisheye = CameraConfig(2688 // 2, 1520 // 2, 567.0 / 4 * 3)
+_mi8_cabin = CameraConfig(2592, 1940, 2038.8)  # S5K3T1: 3.67 mm / 1.8 um; DMS warp downsamples
 _ar_ox_config = DeviceCameraConfig(CameraConfig(1928, 1208, 2648.0), _ar_ox_fisheye, _ar_ox_fisheye)
 
 def _mi8_wide_focal() -> float:
@@ -61,7 +80,7 @@ def _mi8_wide_focal() -> float:
 
 _mi8_config = DeviceCameraConfig(
   CameraConfig(2104, 1560, 2600.0),       # S5K3M3 tele / narrow road
-  _NoneCameraConfig(),
+  _mi8_cabin,                             # S5K3T1 front / cabin DMS
   CameraConfig(1920, 1080, _mi8_wide_focal()),  # IMX363 main / wide road
 )
 _os_config = DeviceCameraConfig(CameraConfig(2688 // 2, 1520 // 2, 1522.0 * 3 / 4), _os_fisheye, _os_fisheye)

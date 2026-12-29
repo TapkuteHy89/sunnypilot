@@ -560,7 +560,7 @@ window.CarrotVisionStart = async function() {
     phase: CARROT_VISION_PHASE.STARTING,
     reason: "user start",
   });
-
+  
   const btn = document.getElementById("visionStartOverlay");
   if (btn) btn.style.display = "none";
 

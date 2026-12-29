@@ -54,6 +54,16 @@ TurnDirection = custom.ModelDataV2SP.TurnDirection
 IGNORED_SAFETY_MODES = (SafetyModel.silent, SafetyModel.noOutput)
 
 
+def should_block_uninitialized_resume(CP: car.CarParams, CS: car.CarState) -> bool:
+  resume_pressed = any(be.type in (ButtonType.accelCruise, ButtonType.resumeCruise) for be in CS.buttonEvents)
+  # BAIC's physical SET+ is also a valid first SET operation. Route b8 shows
+  # the common resume guard rejecting it at vCruise=255 even though SET- on the
+  # same stalk engages normally. The BAIC cruise helper safely initializes the
+  # first target from OEM 0x33F (or the bounded current-speed fallback).
+  baic_first_set = CP.brand == "baic" and CP.openpilotLongitudinalControl
+  return not CP.pcmCruise and CS.vCruise > 250 and resume_pressed and not baic_first_set
+
+
 class SelfdriveD:
   def __init__(self, CP=None, CP_SP=None):
     self.params = Params()
@@ -123,8 +133,8 @@ class SelfdriveD:
 
     car_recognized = self.CP.brand != 'mock'
 
-    # cleanup old params
-    if not self.CP.alphaLongitudinalAvailable:
+    # A failed fingerprint cannot establish that the vehicle lacks Alpha longitudinal.
+    if car_recognized and not self.CP.alphaLongitudinalAvailable:
       self.params.remove("AlphaLongitudinalEnabled")
 
     self.CS_prev = car.CarState.new_message()
@@ -245,8 +255,7 @@ class SelfdriveD:
       return
 
     # Block resume if cruise never previously enabled
-    resume_pressed = any(be.type in (ButtonType.accelCruise, ButtonType.resumeCruise) for be in CS.buttonEvents)
-    if not self.CP.pcmCruise and CS.vCruise > 250 and resume_pressed:
+    if should_block_uninitialized_resume(self.CP, CS):
       self.events.add(EventName.resumeBlocked)
 
     # Handle DM

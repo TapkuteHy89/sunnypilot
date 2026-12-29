@@ -8,7 +8,11 @@ class LatControl(ABC):
     self.dt = dt
     self.sat_limit = CP.steerLimitTimer
     self.sat_time = 0.
-    self.sat_check_min_speed = 10.
+    # BAIC's measured steering limit is most often reached in 15--30 km/h
+    # urban turns. Keep the upstream threshold for other platforms, but make
+    # the saturation signal truthful throughout BAIC's lateral operating
+    # range so the driver and route logs can distinguish a torque-limited turn.
+    self.sat_check_min_speed = 1. if CP.brand == "baic" else 10.
 
     # we define the steer torque scale as [-1.0...1.0]
     self.steer_max = 1.0

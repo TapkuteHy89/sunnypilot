@@ -42,7 +42,7 @@ from openpilot.selfdrive.modeld.parse_model_outputs import Parser
 from openpilot.selfdrive.modeld.fill_model_msg import fill_model_msg, fill_driving_model_data, fill_pose_msg, PublishState
 from openpilot.selfdrive.modeld.constants import ModelConstants, Plan
 from openpilot.selfdrive.modeld.helpers import MODELS_DIR, chestnut_present, chestnut_compiled, modeld_pkl_path, load_oob, wait_for_chestnut
-from openpilot.selfdrive.modeld.mi8_camera import select_road_streams, get_live_wide_camera_extrinsics
+from openpilot.selfdrive.modeld.mi8_camera import select_road_streams, get_live_wide_camera_extrinsics, road_pair_is_fresh
 from openpilot.sunnypilot.livedelay.helpers import get_lat_delay
 from openpilot.sunnypilot.modeld_v2.camera_offset_helper import CameraOffsetHelper
 from openpilot.sunnypilot.modeld_v2.modeld_base import ModelStateBase
@@ -71,7 +71,7 @@ def get_action_from_model(model_output: dict[str, np.ndarray], prev_action: log.
                                                 lat_action_t)
   else:
     desired_accel = model_output['action'][0,1]
-    desired_curvature = model_output['action'][0,0] / (max(1.0, v_ego))**2
+    desired_curvature = model_output['action'][0,0] / max(2.5, v_ego)**2
   stop = should_stop(v_ego, desired_accel)
   desired_accel = smooth_value(desired_accel, prev_action.desiredAcceleration, LONG_SMOOTH_SECONDS)
   if v_ego > MIN_LAT_CONTROL_SPEED:
@@ -174,9 +174,11 @@ class ModelState(ModelStateBase):
     self.mixed_camera_sizes = self.camera_sizes['img'] != self.camera_sizes['big_img']
     if self.mixed_camera_sizes and chestnut:
       raise RuntimeError("mixed-resolution camera preprocessing is not supported on Chestnut")
+    combined_warp = MODELS_DIR / f'driving_warp_{cam_w}x{cam_h}_{extra_cam_w}x{extra_cam_h}_tinygrad.pkl'
+    self.use_combined_warp = self.mixed_camera_sizes and combined_warp.is_file()
     self.pack_inputs()
-    if self.mixed_camera_sizes:
-      self.run_warps = {}
+    self.run_warps = {}
+    if self.mixed_camera_sizes and not self.use_combined_warp:
       for name, (width, height) in self.camera_sizes.items():
         with open(MODELS_DIR / f'driving_warp_{width}x{height}_single_tinygrad.pkl', 'rb') as f:
           run_warp = pickle.load(f)['run']
@@ -184,10 +186,10 @@ class ModelState(ModelStateBase):
         self.run_warps[name] = run_warp
       self.run_warp = None
     else:
-      with open(MODELS_DIR / f'{"big_" if chestnut else ""}driving_warp_{cam_w}x{cam_h}_tinygrad.pkl', 'rb') as f:
+      warp_path = combined_warp if self.use_combined_warp else MODELS_DIR / f'{"big_" if chestnut else ""}driving_warp_{cam_w}x{cam_h}_tinygrad.pkl'
+      with open(warp_path, 'rb') as f:
         self.run_warp = pickle.load(f)['run']
       self.run_warp.captured._linear = lower_and_compile(self.run_warp.captured._linear)
-      self.run_warps = {}
     self.run_model = jits['run']
     self.run_model.captured._linear = lower_and_compile(self.run_model.captured._linear)
     self.outputs = {name: Tensor(np.zeros(shape, dtype=dtype), device=device).realize() for name, (shape, dtype, device) in jits['output_specs'].items()}
@@ -205,8 +207,13 @@ class ModelState(ModelStateBase):
     npy_size = sum(round_up(math.prod(shape) * 4, 128) for shape in shapes.values())
     frame_bytes = sum(self.frame_copy_sizes.values())
     self.packed_input = np.zeros(npy_size + frame_bytes, dtype=np.uint8)
-    self.input_host = Tensor(self.packed_input, device='NPY')._buffer()
     self.input_device = Tensor(self.packed_input, device=self.model_device)._buffer()
+    self.input_host: Buffer | None = None
+    if self.use_combined_warp and self.model_device == 'QCOM':
+      # KGSL exposes this GPU allocation to the CPU. Write the camera data once.
+      self.packed_input = np.frombuffer(self.input_device.as_memoryview(allow_zero_copy=True), dtype=np.uint8)
+    else:
+      self.input_host = Tensor(self.packed_input, device='NPY')._buffer()
     self.npy = {}
     offset = 0
     for name, shape in shapes.items():
@@ -222,8 +229,10 @@ class ModelState(ModelStateBase):
       frame_inputs[name] = input_view(self.input_device, (frame_size,), dtypes.uint8, frame_offset)
       frame_offset += frame_size
 
-    if self.mixed_camera_sizes:
-      self.input_queues.pop('tfm')
+    tfm = self.input_queues.pop('tfm')
+    if self.use_combined_warp:
+      self.warp_inputs = {**frame_inputs, 'M_inv': tfm}
+    elif self.mixed_camera_sizes:
       tfm_size = 3 * 3 * dtypes.float32.itemsize
       self.warp_inputs = {
         name: {
@@ -233,7 +242,6 @@ class ModelState(ModelStateBase):
         for i, name in enumerate(self.vision_input_names)
       }
     else:
-      tfm = self.input_queues.pop('tfm')
       frame_size = self.frame_copy_sizes['img']
       stacked_frames = input_view(self.input_device, (2, frame_size), dtypes.uint8, npy_size)
       self.warp_inputs = {'input_frame': stacked_frames, 'M_inv': tfm}
@@ -243,6 +251,9 @@ class ModelState(ModelStateBase):
 
   def run(self, bufs: dict[str, VisionBuf], transforms: dict[str, np.ndarray],
           inputs: dict[str, np.ndarray], after_enqueue: Callable[[], None] | None = None) -> dict[str, np.ndarray]:
+    if self.input_host is None:
+      # The previous GPU submission must finish reading the shared input buffer.
+      Device[self.model_device].synchronize()
     for i, key in enumerate(self.vision_input_names):
       frame_size = self.frame_copy_sizes[key]
       np.copyto(self.frames[key], np.frombuffer(bufs[key].data, dtype=np.uint8, count=frame_size))
@@ -255,13 +266,13 @@ class ModelState(ModelStateBase):
     self.npy['traffic_convention'][:] = inputs['traffic_convention']
     self.npy['action_t'][:] = inputs['action_t']
 
-    self.input_device.copy_from(self.input_host)
-    if self.mixed_camera_sizes:
+    if self.input_host is not None:
+      self.input_device.copy_from(self.input_host)
+    if self.run_warp is None:
       self.input_queues['new_img'] = Tensor.stack(*(
         self.run_warps[name](**self.warp_inputs[name]) for name in self.vision_input_names
       ))
     else:
-      assert self.run_warp is not None
       self.input_queues['new_img'] = self.run_warp(**self.warp_inputs)
     self.run_model(output_buffers=self.outputs, **self.input_queues)
     if self.chestnut and (err := Device[self.outputs['outputs'].device].error_state.host.view(fmt='q')[0]):
@@ -312,7 +323,9 @@ def main(demo=False):
       break
     time.sleep(.1)
 
-  vipc_client_main = VisionIpcClient("camerad", vipc_client_main_stream, True)
+  # With two Mi 8 cameras, the narrow input can briefly queue two frames.
+  # Read both streams in order and discard old pairs before running inference.
+  vipc_client_main = VisionIpcClient("camerad", vipc_client_main_stream, not mi8_dual_camera)
   vipc_client_extra = VisionIpcClient("camerad", VisionStreamType.VISION_STREAM_WIDE_ROAD, False)
   cloudlog.warning(f"vision stream set up, main_wide_camera: {main_wide_camera}, use_extra_client: {use_extra_client}")
 
@@ -402,7 +415,7 @@ def main(demo=False):
   long_delay = CP.longitudinalActuatorDelay + LONG_SMOOTH_SECONDS
   prev_action = log.ModelDataV2.Action()
 
-  DH = DesireHelper()
+  DH = DesireHelper(require_fresh_nudge=CP.brand == "baic")
   RELC = RoadEdgeLaneChangeController()
 
   while True:
@@ -442,6 +455,10 @@ def main(demo=False):
       # Use single camera
       buf_extra = buf_main
       meta_extra = meta_main
+
+    if mi8_dual_camera and not road_pair_is_fresh(meta_main.timestamp_sof, meta_extra.timestamp_sof,
+                                                  time.clock_gettime_ns(time.CLOCK_BOOTTIME)):
+      continue
 
     sm.update(0)
     desire = DH.desire
@@ -542,9 +559,11 @@ def main(demo=False):
       r_lane_change_prob = desire_state[log.Desire.laneChangeRight]
       lane_change_prob = l_lane_change_prob + r_lane_change_prob
       left_edge, right_edge = RELC.update_and_fill(modelv2_send.modelV2, mdv2sp_send.modelDataV2SP, v_ego)
+      external_blinker = sm['carrotMan'].extBlinker if sm.alive['carrotMan'] and sm.valid['carrotMan'] else 0
       carrot_man = sm['carrotMan'] if sm.alive['carrotMan'] and sm.valid['carrotMan'] else None
-      DH.update(sm['carState'], sm['carControl'].latActive, lane_change_prob, carrot_man=carrot_man,
-                left_edge_detected=left_edge, right_edge_detected=right_edge)
+      DH.update(sm['carState'], sm['carControl'].latActive, lane_change_prob,
+                left_edge_detected=left_edge, right_edge_detected=right_edge,
+                external_blinker=external_blinker, carrot_man=carrot_man)
       modelv2_send.modelV2.meta.laneChangeState = DH.lane_change_state
       modelv2_send.modelV2.meta.laneChangeDirection = DH.lane_change_direction
       mdv2sp_send.valid = modelv2_send.valid
@@ -552,7 +571,7 @@ def main(demo=False):
 
       fill_driving_model_data(drivingdata_send, modelv2_send)
       fill_pose_msg(posenet_send, model_output, meta_main.frame_id, vipc_dropped_frames, meta_main.timestamp_eof,
-                    extrinsics_calibration_seen, wide_camera_from_device_euler if mi8_dual_camera else None)
+                    extrinsics_calibration_seen)
       pm.send('modelV2', modelv2_send)
       pm.send('drivingModelData', drivingdata_send)
       pm.send('cameraOdometry', posenet_send)

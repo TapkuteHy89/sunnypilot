@@ -10,6 +10,8 @@ Wires the aiohttp Application together:
 from __future__ import annotations
 
 import asyncio
+import ipaddress
+import os
 import time
 import traceback
 
@@ -26,6 +28,7 @@ from .services.heartbeat import heartbeat_loop
 from .services.params import HAS_PARAMS
 
 VISION_DIAG_UPLOAD_MAX_BYTES = 16 * 1024 * 1024
+LAN_ALLOWED_PATHS = frozenset({"/ws/vehicle"})
 
 
 # ===== request log middleware =====
@@ -41,6 +44,22 @@ async def log_mw(request, handler):
     #dt = (time.time() - t0) * 1000
     #print(f"[REQ] {ip} {request.method} {request.path_qs} {dt:.1f}ms UA={ua[:80]}")
     pass
+
+
+def remote_path_allowed(remote: str | None, path: str) -> bool:
+  try:
+    if remote is not None and ipaddress.ip_address(remote).is_loopback:
+      return True
+  except ValueError:
+    pass
+  return path in LAN_ALLOWED_PATHS
+
+
+@web.middleware
+async def lan_guard_mw(request, handler):
+  if not remote_path_allowed(request.remote, request.path):
+    raise web.HTTPForbidden(text="remote access is limited to the vehicle stream")
+  return await handler(request)
 
 
 def _do_gc_and_trim() -> None:
@@ -80,7 +99,9 @@ async def on_startup(app: web.Application) -> None:
   app["realtime_broker_poll_lock"] = asyncio.Lock()
   app["realtime_camera_hub"] = CameraWsHub(messaging)
   app["realtime_raw_hub"] = RawWsHub(messaging)
-  if HAS_PARAMS:
+  # The legacy heartbeat publishes the device IP to a third-party endpoint.
+  # Keep it opt-in; the local web UI does not need it.
+  if HAS_PARAMS and os.environ.get("CARROT_HEARTBEAT_ENABLED") == "1":
     app["hb_task"] = asyncio.create_task(heartbeat_loop(app))
   app["git_status_task"] = asyncio.create_task(git_status_loop())
   asyncio.create_task(_malloc_trim_loop())
@@ -127,7 +148,7 @@ async def on_cleanup(app: web.Application) -> None:
 
 
 def make_app() -> web.Application:
-  app = web.Application(middlewares=[log_mw], client_max_size=VISION_DIAG_UPLOAD_MAX_BYTES)
+  app = web.Application(middlewares=[lan_guard_mw, log_mw], client_max_size=VISION_DIAG_UPLOAD_MAX_BYTES)
   app.on_startup.append(on_startup)
   app.on_cleanup.append(on_cleanup)
 

@@ -36,7 +36,9 @@ class UIStateSP:
     self.is_sp_release: bool = self.params.get_bool("IsReleaseSpBranch")
     self.sm_services_ext = [
       "modelManagerSP", "selfdriveStateSP", "longitudinalPlanSP", "backupManagerSP",
-      "lateralTorqueParameters", "carStateSP", "liveMapDataSP", "carParamsSP", "lateralDelay"
+      "lateralTorqueParameters", "carStateSP", "liveMapDataSP", "carParamsSP", "lateralDelay",
+      # Carrot HUD reads TBT, road and speed-limit fields from this service.
+      "carrotMan",
     ]
 
     self.sunnylink_state = SunnylinkState()
@@ -209,18 +211,17 @@ class UIStateSP:
         self.params.remove("LateralJerkTorqueController")
 
       # Alpha longitudinal: clear if not available
-      if not CP.alphaLongitudinalAvailable:
+      if CP.brand != "mock" and not CP.alphaLongitudinalAvailable:
         self.params.remove("AlphaLongitudinalEnabled")
 
       # BSM not available: clear BSM-dependent settings
       if not has_bsm(CP, self.CP_SP):
         self.params.remove("AutoLaneChangeBsmDelay")
     else:
-      # No CarParams: clear all car-dependent params as safety default
+      # No CarParams yet: cruise capability is still unknown.
       self.params.remove("EnforceTorqueControl")
       self.params.remove("NeuralNetworkLateralControl")
       self.params.remove("LateralJerkTorqueController")
-      self.params.remove("AlphaLongitudinalEnabled")
 
     # ICBM: clear if not available or if full longitudinal control is active
     if self.CP_SP is not None:
@@ -234,8 +235,9 @@ class UIStateSP:
     # Cruise features requiring longitudinal or ICBM
     if not (has_long or self.has_icbm):
       self.params.remove("CustomAccIncrementsEnabled")
-      self.params.remove("SmartCruiseControlVision")
-      self.params.remove("SmartCruiseControlMap")
+      if CP is not None and CP.brand != "mock" and self.CP_SP is not None:
+        self.params.remove("SmartCruiseControlVision")
+        self.params.remove("SmartCruiseControlMap")
 
 
 class DeviceSP:

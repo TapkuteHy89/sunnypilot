@@ -3,10 +3,10 @@ import os
 import numpy as np
 
 from openpilot.cereal.visionipc import VisionStreamType
-from openpilot.common.transformations.orientation import euler_from_rot, rot_from_euler
 
 
 MAX_WIDE_CAMERA_ANGLE = np.radians(5.0)
+MAX_ROAD_PAIR_AGE_NS = 100_000_000
 
 
 def is_mi8_hardware() -> bool:
@@ -31,16 +31,15 @@ def select_road_streams(available_streams, mi8_hardware: bool | None = None):
   return main_stream, use_extra_client, main_wide_camera, mi8_dual_camera
 
 
+def road_pair_is_fresh(main_sof: int, wide_sof: int, now: int) -> bool:
+  # Both SOFs timestamp the exposure. EOF is estimated with different readout
+  # offsets on these two sensors. Bound the oldest input to two 20 Hz periods.
+  return (0 < min(main_sof, wide_sof) and max(main_sof, wide_sof) <= now and
+          now - min(main_sof, wide_sof) <= MAX_ROAD_PAIR_AGE_NS)
+
+
 def get_live_wide_camera_extrinsics(extrinsics_calibration) -> np.ndarray | None:
   values = np.asarray(extrinsics_calibration.wideFromDeviceEuler, dtype=np.float32)
   if values.shape != (3,) or not np.isfinite(values).all() or np.any(np.abs(values) > MAX_WIDE_CAMERA_ANGLE):
     return None
   return values
-
-
-def compose_wide_camera_extrinsics(current: np.ndarray | None, residual: np.ndarray) -> np.ndarray:
-  """Convert the model residual into the absolute wide-from-device rotation."""
-  residual = np.asarray(residual, dtype=np.float32)
-  if current is None:
-    return residual
-  return euler_from_rot(rot_from_euler(current) @ rot_from_euler(residual)).astype(np.float32)

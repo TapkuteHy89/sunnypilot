@@ -1,6 +1,37 @@
 import math
 
 
+EXTERNAL_ROUTE_RESEND_FRAMES = 100  # 10 seconds at carrot_man's 10 Hz loop
+
+
+def should_republish_external_route(frame: int, native_navigation_enabled: bool,
+                                    route_active: bool, route_source: str) -> bool:
+  """Mirror navd's recovery lease for an externally-owned canonical route."""
+  return (not native_navigation_enabled and route_active and route_source in ("external", "osm") and
+          frame % EXTERNAL_ROUTE_RESEND_FRAMES == 0)
+
+
+def external_route_should_be_active(has_points: bool, navigation_valid: bool, navigation_source: str) -> bool:
+  """A decoded TCP route becomes control-active only under a valid UDP lease."""
+  return has_points and navigation_valid and navigation_source == "google_nav"
+
+
+def external_route_blocks_fallback(route_active: bool, has_points: bool, now: float,
+                                   pending_until: float) -> bool:
+  """Give the ACKed phone route time to establish its UDP lease before OSM fallback."""
+  return route_active or (has_points and now < pending_until)
+
+
+def store_external_route_destination(params, coords: list[dict]) -> None:
+  """Write the route destination using the typed Params JSON contract."""
+  if coords:
+    destination = dict(coords[-1])
+    destination['place_name'] = "External Navi"
+    params.put("NavDestination", destination)
+  else:
+    params.remove("NavDestination")
+
+
 OSM_TURN_MIN_ANGLE_DEG = 50.0
 OSM_TURN_MAX_ANGLE_DEG = 135.0
 OSM_TURN_MIN_DISTANCE_M = 20.0

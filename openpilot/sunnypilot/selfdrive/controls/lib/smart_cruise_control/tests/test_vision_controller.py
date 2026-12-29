@@ -15,9 +15,12 @@ from openpilot.common.params import Params
 from openpilot.common.realtime import DT_MDL
 from openpilot.selfdrive.car.cruise import V_CRUISE_UNSET
 from openpilot.selfdrive.modeld.constants import ModelConstants
-from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control import MIN_V
-from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control import BAIC_TARGET_LAT_ACCEL
-from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.vision_controller import SmartCruiseControlVision, _ENTERING_PRED_LAT_ACC_TH
+from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control import (
+  BAIC_MIN_ACTIVATION_V, BAIC_TARGET_LAT_ACCEL, MIN_V,
+)
+from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.vision_controller import (
+  _BAIC_ENTERING_PRED_LAT_ACC_TH, _ENTERING_PRED_LAT_ACC_TH, SmartCruiseControlVision,
+)
 from openpilot.common.test import OpenpilotTestCase
 
 VisionState = custom.LongitudinalPlanSP.SmartCruiseControl.VisionState
@@ -209,7 +212,7 @@ class TestSmartCruiseControlVision(OpenpilotTestCase):
 
   # TODO-SP: mock modelV2 data to test other states
 
-  def test_baic_profile_detects_curve_before_target_is_exceeded(self):
+  def test_baic_enters_before_standard_threshold(self):
     baic = SmartCruiseControlVision("baic")
     n = len(ModelConstants.T_IDXS)
     mdl = generate_modelV2()
@@ -221,23 +224,56 @@ class TestSmartCruiseControlVision(OpenpilotTestCase):
     baic.update(self.sm, True, False, v_ego, 0.0, 16.11)
     baic.update(self.sm, True, False, v_ego, 0.0, 16.11)
 
+    assert baic.max_pred_lat_acc >= _BAIC_ENTERING_PRED_LAT_ACC_TH
+    assert baic.max_pred_lat_acc < _ENTERING_PRED_LAT_ACC_TH
     assert baic.state == VisionState.entering
-    assert baic.max_pred_lat_acc < BAIC_TARGET_LAT_ACCEL
-    assert baic.output_v_target > v_ego
+    assert baic.output_v_target < v_ego
 
   def test_baic_uses_shared_requested_lateral_acceleration(self):
     baic = SmartCruiseControlVision("baic")
     n = len(ModelConstants.T_IDXS)
     mdl = generate_modelV2()
-    # Use demand above the shared target to verify that the BAIC profile slows.
+    # Use demand above the standard target to verify that the BAIC profile slows.
     mdl.modelV2.velocity.x = [1.0 for _ in range(n)]
-    mdl.modelV2.orientationRate.z = [1.443 for _ in range(n)]
+    mdl.modelV2.orientationRate.z = [3.0 for _ in range(n)]
     self.sm["modelV2"] = mdl.modelV2
 
     v_ego = 49.0 / 3.6
     baic.update(self.sm, True, False, v_ego, 0.0, 50.0 / 3.6)
     baic.update(self.sm, True, False, v_ego, 0.0, 50.0 / 3.6)
 
-    assert baic.target_lat_acc == BAIC_TARGET_LAT_ACCEL == 1.0
+    assert baic.target_lat_acc == BAIC_TARGET_LAT_ACCEL == 0.70
     assert baic.state == VisionState.entering
     assert baic.output_v_target < v_ego
+
+  def test_baic_curve_control_operates_below_generic_speed_floor(self):
+    baic = SmartCruiseControlVision("baic")
+    standard = SmartCruiseControlVision()
+    n = len(ModelConstants.T_IDXS)
+    mdl = generate_modelV2()
+    mdl.modelV2.velocity.x = [1.0 for _ in range(n)]
+    mdl.modelV2.orientationRate.z = [2.0 for _ in range(n)]
+    self.sm["modelV2"] = mdl.modelV2
+
+    v_ego = 18.0 / 3.6
+    assert BAIC_MIN_ACTIVATION_V < v_ego < MIN_V
+    baic.update(self.sm, True, False, v_ego, 0.0, 40.0 / 3.6)
+    baic.update(self.sm, True, False, v_ego, 0.0, 40.0 / 3.6)
+    standard.update(self.sm, True, False, v_ego, 0.0, 40.0 / 3.6)
+    standard.update(self.sm, True, False, v_ego, 0.0, 40.0 / 3.6)
+
+    assert baic.state == VisionState.entering
+    assert standard.state == VisionState.enabled
+    assert baic.output_v_target < v_ego
+    # BAIC applies the horizon term to the real curve target, but never emits a
+    # zero/negative target. The generic controller keeps its upstream floor.
+    assert np.isclose(baic.output_v_target, BAIC_MIN_ACTIVATION_V)
+    assert standard.output_v_target == V_CRUISE_UNSET
+
+  def test_baic_brakes_early_enough_for_logged_curve(self):
+    baic = SmartCruiseControlVision("baic")
+    baic.state = VisionState.entering
+    baic.max_pred_lat_acc = 0.94
+
+    assert _BAIC_ENTERING_PRED_LAT_ACC_TH == 0.60
+    assert baic._update_solution() <= -0.45

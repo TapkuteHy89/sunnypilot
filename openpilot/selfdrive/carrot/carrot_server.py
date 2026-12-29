@@ -24,7 +24,8 @@ def main():
     print("[carrot_server] failed to set core affinity")
 
   parser = argparse.ArgumentParser()
-  parser.add_argument("--host", type=str, default="0.0.0.0")
+  parser.add_argument("--host", type=str, default="0.0.0.0", choices=("0.0.0.0", "127.0.0.1", "::1", "localhost"),
+                      help="middleware exposes only /ws/vehicle to LAN clients")
   parser.add_argument("--port", type=int, default=7000)
   parser.add_argument("--settings", type=str, default=DEFAULT_SETTINGS_PATH,
                       help="path to carrot_settings.json")

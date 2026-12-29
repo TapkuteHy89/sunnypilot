@@ -19,6 +19,7 @@ from typing import NamedTuple
 from importlib.resources import as_file, files
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.hardware import HARDWARE, PC
+from openpilot.system.ui.lib.display_layout import DisplayLayout, get_display_layout, map_touch_to_content
 from openpilot.system.ui.lib.multilang import FONT_FALLBACK_LANGUAGES, TRANSLATIONS_DIR, multilang
 from openpilot.common.realtime import Ratekeeper
 
@@ -111,6 +112,7 @@ class FontWeight(StrEnum):
   SEMI_BOLD = "Inter-SemiBold.ttf"
   UNIFONT = "unifont.otf"
   AUDIOWIDE = "Audiowide-Regular.ttf"
+  CARROT = "KaiGenGothicKR-Bold.ttf"
 
   # Small UI fonts
   DISPLAY_REGULAR = "Inter-Regular.ttf"
@@ -160,6 +162,7 @@ class MouseEvent(NamedTuple):
 class MouseState:
   def __init__(self, scale: float = 1.0):
     self._scale = scale
+    self._display_layout = DisplayLayout()
     self._events: deque[MouseEvent] = deque(maxlen=MOUSE_THREAD_RATE)  # bound event list
     self._prev_mouse_event: list[MouseEvent | None] = [None] * MAX_TOUCH_SLOTS
 
@@ -167,6 +170,9 @@ class MouseState:
     self._lock = threading.Lock()
     self._exit_event = threading.Event()
     self._thread = None
+
+  def set_display_layout(self, layout: DisplayLayout):
+    self._display_layout = layout
 
   def get_events(self) -> list[MouseEvent]:
     with self._lock:
@@ -198,8 +204,7 @@ class MouseState:
     #  detect swipe-stop-lift via event gaps instead of the fragile decel heuristic.
     for slot in range(MAX_TOUCH_SLOTS):
       mouse_pos = rl.get_touch_position(slot)
-      x = mouse_pos.x / self._scale if self._scale != 1.0 else mouse_pos.x
-      y = mouse_pos.y / self._scale if self._scale != 1.0 else mouse_pos.y
+      x, y = map_touch_to_content(mouse_pos.x, mouse_pos.y, self._scale, self._display_layout)
       ev = MouseEvent(
         MousePos(x, y),
         slot,
@@ -237,6 +242,7 @@ class GuiApplication(GuiApplicationExt):
     self._scaled_height += self._scaled_height % 2
 
     self._render_texture: rl.RenderTexture | None = None
+    self._display_layout = DisplayLayout()
     self._burn_in_shader: rl.Shader | None = None
     self._ffmpeg_proc: subprocess.Popen | None = None
     self._ffmpeg_queue: queue.Queue | None = None
@@ -304,7 +310,17 @@ class GuiApplication(GuiApplicationExt):
 
       rl.init_window(self._scaled_width, self._scaled_height, title)
 
-      needs_render_texture = self._scale != 1.0 or BURN_IN_MODE or RECORD
+      self._display_layout = get_display_layout(
+        self._scaled_width, self._scaled_height, rl.get_screen_width(), rl.get_screen_height())
+      self._mouse.set_display_layout(self._display_layout)
+      if self._display_layout.active:
+        cloudlog.event("mi8_display_notch_layout", content_width=self._scaled_width, content_height=self._scaled_height,
+                       screen_width=rl.get_screen_width(), screen_height=rl.get_screen_height(),
+                       render_width=rl.get_render_width(), render_height=rl.get_render_height(),
+                       draw_offset_x=self._display_layout.draw_offset_x,
+                       touch_offset_x=self._display_layout.touch_offset_x)
+
+      needs_render_texture = self._scale != 1.0 or BURN_IN_MODE or RECORD or self._display_layout.active
       if self._scale != 1.0:
         rl.set_mouse_scale(1 / self._scale, 1 / self._scale)
       if needs_render_texture:
@@ -664,7 +680,8 @@ class GuiApplication(GuiApplicationExt):
           rl.begin_drawing()
           rl.clear_background(rl.BLACK)
           src_rect = rl.Rectangle(0, 0, float(self._scaled_width), -float(self._scaled_height))
-          dst_rect = rl.Rectangle(0, 0, float(self._scaled_width), float(self._scaled_height))
+          dst_rect = rl.Rectangle(float(self._display_layout.draw_offset_x), float(self._display_layout.draw_offset_y),
+                                  float(self._scaled_width), float(self._scaled_height))
           texture = self._render_texture.texture
           if texture:
             if BURN_IN_MODE and self._burn_in_shader:

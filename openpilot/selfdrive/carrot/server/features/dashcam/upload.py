@@ -196,10 +196,12 @@ def upload_folder_to_ftp(
     if should_cancel and should_cancel():
       raise RuntimeError("upload canceled")
 
-  ftp_server = os.environ.get("CARROT_FTP_SERVER", "shind0.synology.me")
-  ftp_port = int(os.environ.get("CARROT_FTP_PORT", "8021"))
-  ftp_username = os.environ.get("CARROT_FTP_USERNAME", "carrotpilot")
-  ftp_password = os.environ.get("CARROT_FTP_PASSWORD", "Ekdrmsvkdlffjt7710")
+  ftp_server = os.environ.get("CARROT_FTP_SERVER", "").strip()
+  ftp_port = int(os.environ.get("CARROT_FTP_PORT", "21"))
+  ftp_username = os.environ.get("CARROT_FTP_USERNAME", "").strip()
+  ftp_password = os.environ.get("CARROT_FTP_PASSWORD", "")
+  if not ftp_server or not ftp_username or not ftp_password:
+    raise RuntimeError("FTP upload is not configured")
 
   check_cancel()
   ftp = FTP()

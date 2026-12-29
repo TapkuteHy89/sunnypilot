@@ -24,6 +24,8 @@ MIN_OKAY_WINDOW_SEC = 25.0
 MIN_RECOVERY_BUFFER_SEC = 2.0
 MIN_VEGO = 50.0 * CV.MPH_TO_MS
 BAIC_MIN_VEGO = 25.0 * CV.KPH_TO_MS
+BAIC_DELAY_RATE = .02  # seconds of delay per second
+DELAY_PUBLISH_PERIOD = .25  # deviceMotion at 20 Hz, published every five frames
 MIN_ABS_YAW_RATE = 0.0
 MAX_YAW_RATE_SANITY_CHECK = 1.0
 MIN_NCC = 0.95
@@ -39,7 +41,7 @@ LAG_CANDIDATE_CORR_THRESHOLD = 0.9
 SMOOTH_K = 5
 SMOOTH_SIGMA = 1.0
 
-VERSION = 1  # bump this to invalidate old parameter caches
+VERSION = 2  # invalidate estimates accepted with the old peak-confidence calculation
 
 
 def masked_symmetric_moving_average(x: np.ndarray, mask: np.ndarray, k: int, sigma: float) -> np.ndarray:
@@ -185,6 +187,7 @@ class LateralLagEstimator:
     self.okay_window_sec = okay_window_sec
     self.min_recovery_buffer_sec = min_recovery_buffer_sec
     self.initial_lag = CP.steerActuatorDelay + 0.2
+    self.is_baic = CP.brand == "baic"
     self.block_size = block_size
     self.block_count = block_count
     self.min_valid_block_count = min_valid_block_count
@@ -192,7 +195,7 @@ class LateralLagEstimator:
     # routes, which are primarily urban and top out well below that speed.
     # Keep the high-speed default for all existing ports and use a per-brand
     # floor that still provides enough excitation for the BAIC torque system.
-    self.min_vego = BAIC_MIN_VEGO if min_vego is None and CP.brand == "baic" else (MIN_VEGO if min_vego is None else min_vego)
+    self.min_vego = BAIC_MIN_VEGO if min_vego is None and self.is_baic else (MIN_VEGO if min_vego is None else min_vego)
     self.min_yr = min_yr
     self.min_ncc = min_ncc
     self.min_confidence = min_confidence
@@ -223,6 +226,20 @@ class LateralLagEstimator:
     window_len = int(self.window_sec / self.dt)
     self.points = Points(window_len)
     self.block_avg = BlockAverage(self.block_count, self.block_size, valid_blocks, initial_lag)
+    self.applied_delay = self.initial_lag
+    self.delay_publish_time = None
+
+  def update_applied_delay(self, target: float, valid: bool) -> float:
+    if not self.is_baic:
+      return target
+    if self.delay_publish_time is not None and valid:
+      # Do not spend a data gap's full time budget on one publication.
+      elapsed = min(max(self.t - self.delay_publish_time, 0.), DELAY_PUBLISH_PERIOD)
+      max_step = BAIC_DELAY_RATE * elapsed
+      self.applied_delay += min(max(target - self.applied_delay, -max_step), max_step)
+    if self.delay_publish_time is None or self.t > self.delay_publish_time:
+      self.delay_publish_time = self.t
+    return self.applied_delay
 
   def get_msg(self, valid: bool, debug: bool = False) -> capnp._DynamicStructBuilder:
     msg = messaging.new_message('lateralDelay')
@@ -241,9 +258,10 @@ class LateralLagEstimator:
       lateralDelay.status = log.LateralDelay.Status.unestimated
 
     if lateralDelay.status == log.LateralDelay.Status.estimated:
-      lateralDelay.lateralDelay = min(MAX_LAG, max(MIN_LAG, valid_mean_lag))
+      target_delay = min(MAX_LAG, max(MIN_LAG, valid_mean_lag))
     else:
-      lateralDelay.lateralDelay = self.initial_lag
+      target_delay = self.initial_lag
+    lateralDelay.lateralDelay = self.update_applied_delay(target_delay, valid)
 
     if not np.isnan(current_mean_lag) and not np.isnan(current_std):
       lateralDelay.lateralDelayEstimate = current_mean_lag
@@ -340,7 +358,7 @@ class LateralLagEstimator:
                      dt: float, min_lag: float, max_lag: float) -> tuple[float, float, float]:
     assert len(expected_sig) == len(actual_sig)
     min_lag_samples, max_lag_samples, one_sec_samples = int(round(min_lag / dt)), int(round(max_lag / dt)), int(round(1.0 / dt))
-    padded_size = fft_next_good_size(len(expected_sig) + max(max_lag_samples, one_sec_samples))
+    padded_size = fft_next_good_size(len(expected_sig) + max(max_lag_samples, one_sec_samples) + CORR_BORDER_OFFSET)
 
     ncc = masked_normalized_cross_correlation(expected_sig, actual_sig, mask, padded_size)
 
@@ -350,17 +368,26 @@ class LateralLagEstimator:
     confidence_roi = np.s_[threshold_roi.start - CORR_BORDER_OFFSET: threshold_roi.stop + CORR_BORDER_OFFSET] # threshold range +/- border
     roi_ncc, confidence_roi_ncc, threshold_roi_ncc = ncc[roi], ncc[confidence_roi], ncc[threshold_roi]
 
-    max_corr_index = np.argmax(roi_ncc)
-    corr = roi_ncc[max_corr_index]
-    lag = parabolic_peak_interp(roi_ncc, max_corr_index) * dt + min_lag
+    peak = roi.start + int(np.argmax(roi_ncc))
+    peak_samples = ncc[peak - 1:peak + 2]
+    lag = (peak - len(expected_sig) + 1) * dt
+    corr = ncc[peak]
+    # A maximum in the allowed range can still be on the slope of a peak outside it.
+    if corr <= max(peak_samples[0], peak_samples[2]):
+      return lag, corr, 0.0
+    lag += (parabolic_peak_interp(peak_samples, 1) - 1) * dt
+    lag = max(min_lag, lag)
 
     # to estimate lag confidence, gather all high-correlation candidates and see how spread they are
     # if e.g. 0.8 and 0.4 are both viable, this is an ambiguous case
     ncc_thresh = (threshold_roi_ncc.max() - threshold_roi_ncc.min()) * LAG_CANDIDATE_CORR_THRESHOLD + threshold_roi_ncc.min()
     good_lag_candidate_mask = confidence_roi_ncc >= ncc_thresh
+    peak_in_confidence_roi = peak - confidence_roi.start
+    if not good_lag_candidate_mask[peak_in_confidence_roi]:
+      return lag, corr, 0.0
     good_lag_candidate_edges = np.diff(good_lag_candidate_mask.astype(int), prepend=0, append=0)
     starts, ends = np.where(good_lag_candidate_edges == 1)[0], np.where(good_lag_candidate_edges == -1)[0] - 1
-    run_idx = np.searchsorted(starts, max_corr_index + CORR_BORDER_OFFSET, side='right') - 1
+    run_idx = np.searchsorted(starts, peak_in_confidence_roi, side='right') - 1
     width = ends[run_idx] - starts[run_idx] + 1
     confidence = np.clip(1 - width * dt, 0, 1)
 
@@ -382,6 +409,10 @@ def retrieve_initial_lag(params: Params, CP: car.CarParams):
         assert valid_blocks <= BLOCK_NUM, "Invalid number of valid blocks"
         assert status != log.LateralDelay.Status.invalid, "Lag estimate is invalid"
         assert version == VERSION, f"Lag estimate is from a different version (got {version}, expected {VERSION})"
+        if CP.brand == "baic" and (status != log.LateralDelay.Status.estimated or valid_blocks < BLOCK_NUM_NEEDED or
+                                  not MIN_LAG <= lag <= MAX_LAG):
+          # A saved provisional mean cannot recreate several independent blocks.
+          return None
         return lag, valid_blocks
     except Exception as e:
       cloudlog.error(f"Failed to retrieve initial lag: {e}")

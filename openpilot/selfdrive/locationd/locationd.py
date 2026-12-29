@@ -12,7 +12,10 @@ from openpilot.common.transformations.orientation import rot_from_euler
 from openpilot.common.realtime import config_realtime_process
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
+from openpilot.common.hardware import COMMA_HARDWARE
+from openpilot.common.hardware.comma.hardware import is_mi8_hardware
 from openpilot.selfdrive.locationd.helpers import rotate_std
+from openpilot.selfdrive.locationd.input_validity import CameraInputValidityTracker
 from openpilot.selfdrive.locationd.models.pose_kf import PoseKalman, States
 from openpilot.selfdrive.locationd.models.constants import ObservationKind, GENERATED_DIR
 
@@ -28,6 +31,7 @@ INPUT_INVALID_LIMIT = 2.0 # 1 (camodo) / 9 (sensor) bad input[s] ignored
 INPUT_INVALID_RECOVERY = 10.0 # ~10 secs to resume after exceeding allowed bad inputs by one
 POSENET_STD_INITIAL_VALUE = 10.0
 POSENET_STD_HIST_HALF = 20
+MI8_CAMERA_INPUT_INVALID_GRACE_FRAMES = 6  # 0.3 s at the 20 Hz camera-odometry trigger
 CAM_ODO_POSE_DELAY = 0.1 # dependent on the vision model context frames and temporal frequency (current model is 5 fps with 2 context frames)
 CAM_ODO_ROT_STD_MULT = 10
 CAM_ODO_TRANS_STD_MULT = 4
@@ -280,6 +284,9 @@ def main():
   filter_initialized = False
   critical_services = ["accelerometer", "gyroscope", "cameraOdometry"]
   observation_input_invalid = defaultdict(int)
+  camera_input_validity = CameraInputValidityTracker(
+    MI8_CAMERA_INPUT_INVALID_GRACE_FRAMES if COMMA_HARDWARE and is_mi8_hardware() else 0,
+  )
 
   input_invalid_limit = {s: round(INPUT_INVALID_LIMIT * (SERVICE_LIST[s].frequency / 20.)) for s in critical_services}
   input_invalid_threshold = {s: input_invalid_limit[s] - 0.5 for s in critical_services}
@@ -329,8 +336,22 @@ def main():
 
     if sm.updated["cameraOdometry"]:
       critical_service_inputs_valid = all(observation_input_invalid[s] < input_invalid_threshold[s] for s in critical_services)
-      inputs_valid = sm.all_valid() and critical_service_inputs_valid
+      camera_chain_valid = sm.valid["cameraOdometry"] and sm.valid["extrinsicsCalibration"]
+      other_inputs_valid = sm.valid["carState"] and critical_service_inputs_valid
+      previous_camera_invalid_frames = camera_input_validity.invalid_frames
+      inputs_valid = camera_input_validity.update(camera_chain_valid, other_inputs_valid)
       sensors_valid = sensor_all_checks(acc_msgs, gyro_msgs, sensor_valid, sensor_recv_time, sensor_alive, SIMULATION)
+
+      if camera_input_validity.grace_frames > 0:
+        invalid_services = [s for s in ("cameraOdometry", "extrinsicsCalibration") if not sm.valid[s]]
+        if camera_input_validity.invalid_frames == 1 and previous_camera_invalid_frames == 0:
+          cloudlog.event("locationd_camera_input_grace_started", invalid_services=invalid_services,
+                         grace_frames=camera_input_validity.grace_frames)
+        elif camera_chain_valid and previous_camera_invalid_frames > 0:
+          cloudlog.event("locationd_camera_input_grace_recovered", invalid_frames=previous_camera_invalid_frames)
+        elif camera_input_validity.invalid_frames == camera_input_validity.grace_frames + 1:
+          cloudlog.event("locationd_camera_input_grace_exhausted", error=True,
+                         invalid_services=invalid_services, invalid_frames=camera_input_validity.invalid_frames)
 
       msg = estimator.get_msg(sensors_valid, inputs_valid, filter_initialized)
       pm.send("deviceMotion", msg)

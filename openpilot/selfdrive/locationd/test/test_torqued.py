@@ -17,7 +17,8 @@ class TestTorqued(OpenpilotTestCase):
     CP.lateralTuning.torque.friction = 0.1
     est = TorqueEstimator(CP)
     assert est.use_params
-    assert est.lat_accel_offset_limit == BAIC_LAT_ACCEL_OFFSET_LIMIT
+    assert est.lat_accel_offset_limit == BAIC_LAT_ACCEL_OFFSET_LIMIT == 0.0
+    assert est.get_msg().lateralTorqueParameters.latAccelOffsetFiltered == 0.0
     np.testing.assert_array_equal(est.min_bucket_points, RELAXED_MIN_BUCKET_POINTS)
     assert est.factor_sanity == 0.3
     assert est.friction_sanity == 0.5

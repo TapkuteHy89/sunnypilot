@@ -221,7 +221,10 @@ class AugmentedRoadView(CameraView):
     self._update_calibration()
 
     alert_to_render, not_animating_out = self._alert_renderer.will_render()
-    show_navigation = ui_state.navigation_enabled and ui_state.nav_destination_set and alert_to_render is None
+    # NaviPilot is an external navigation provider on Mi 8. It publishes the
+    # standard navInstruction service even when the built-in navd/mapsd pair is
+    # disabled, so a valid canonical instruction is sufficient to show guidance.
+    show_navigation = ((ui_state.navigation_enabled and ui_state.nav_destination_set) or self._navigation.routing) and alert_to_render is None
 
     # Create inner content area with border padding
     self._content_rect = rl.Rectangle(

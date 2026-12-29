@@ -3,9 +3,9 @@ from __future__ import annotations
 import time
 from typing import Any
 
-from .contract import DEFAULT_CAMERA_KIND, PAYLOAD_KIND_SERVICE_RAW, SCHEMA_VERSION
-from .normalize import safe_bool, safe_enum_int, safe_float, safe_get, safe_int, safe_text, to_list
-from .services import common_services, optional_services
+from openpilot.selfdrive.carrot.server.live_runtime.contract import DEFAULT_CAMERA_KIND, PAYLOAD_KIND_SERVICE_RAW, SCHEMA_VERSION
+from openpilot.selfdrive.carrot.server.live_runtime.normalize import safe_bool, safe_enum_int, safe_float, safe_get, safe_int, safe_text, to_list
+from openpilot.selfdrive.carrot.server.live_runtime.services import common_services, optional_services
 
 
 # LIVE PAYLOAD SAFETY RULES:
@@ -17,7 +17,7 @@ from .services import common_services, optional_services
 # - Missing services are represented as None under services[name].
 #
 def empty_live_payload(*, repo_flavor: str, selected_camera: str = DEFAULT_CAMERA_KIND) -> dict:
-  now_ms = int(time.time() * 1000)
+  now_ms = time.time_ns() // 1_000_000
   return {
     "meta": {
       "schemaVersion": SCHEMA_VERSION,
@@ -52,7 +52,7 @@ def build_live_payload(
   capability_flags: list[str] | None = None,
   previous_payload: dict | None = None,
 ) -> dict:
-  now_ms = int(time.time() * 1000)
+  now_ms = time.time_ns() // 1_000_000
   payload = previous_payload if isinstance(previous_payload, dict) else empty_live_payload(repo_flavor=repo_flavor, selected_camera=selected_camera)
   meta = payload.get("meta")
   if not isinstance(meta, dict):
@@ -123,6 +123,23 @@ def build_snapshot(
     params_snapshot=params_snapshot,
     capability_flags=capability_flags,
   )
+
+
+def build_selected_service_payloads(sm: Any, names: tuple[str, ...]) -> dict[str, Any]:
+  """Build requested semantic services, including raw-WS-only model services."""
+  payloads: dict[str, Any] = {}
+  for name in names:
+    service = _service(sm, name)
+    builder = _SERVICE_BUILDERS.get(name)
+    if service is None or builder is None:
+      continue
+    try:
+      value = builder(service)
+    except Exception:
+      value = None
+    if isinstance(value, dict):
+      payloads[name] = value
+  return payloads
 
 
 def _service_alive_map(sm: Any) -> dict[str, bool]:
@@ -278,10 +295,8 @@ def _sync_leads_payloads(target: list[Any], source: Any, limit: int = 4) -> list
   for idx, lead in enumerate(items):
     payload = target[idx] if idx < len(target) and isinstance(target[idx], dict) else {}
     payload["prob"] = safe_float(safe_get(lead, "prob"))
-    payload["x"] = safe_float(safe_get(lead, "x"))
-    payload["y"] = safe_float(safe_get(lead, "y"))
-    payload["v"] = safe_float(safe_get(lead, "v"))
-    payload["a"] = safe_float(safe_get(lead, "a"))
+    for axis in ("x", "y", "v", "a"):
+      _fill_list(_ensure_list(payload, axis), safe_get(lead, axis), limit=8)
     if idx < len(target):
       target[idx] = payload
     else:
@@ -332,6 +347,9 @@ def _build_car_state(service: Any, previous: dict[str, Any] | None = None) -> di
   p["softHoldActive"] = safe_int(safe_get(service, "softHoldActive"))
   p["carrotCruise"] = safe_int(safe_get(service, "carrotCruise"))
   p["brakeLights"] = safe_bool(safe_get(service, "brakeLights"))
+  p["leftBlinker"] = safe_bool(safe_get(service, "leftBlinker"))
+  p["rightBlinker"] = safe_bool(safe_get(service, "rightBlinker"))
+  p["leftLatDist"] = safe_float(safe_get(service, "leftLatDist"))
   p["leftBlindspot"] = safe_bool(safe_get(service, "leftBlindspot"))
   p["rightBlindspot"] = safe_bool(safe_get(service, "rightBlindspot"))
   p["standstill"] = safe_bool(safe_get(service, "standstill"))
@@ -341,6 +359,7 @@ def _build_car_state(service: Any, previous: dict[str, Any] | None = None) -> di
 def _build_controls_state(service: Any, previous: dict[str, Any] | None = None) -> dict[str, Any]:
   p = previous if isinstance(previous, dict) else {}
   p["enabled"] = safe_bool(safe_get(service, "enabled"))
+  p["active"] = safe_bool(safe_get(service, "active"), safe_bool(safe_get(service, "enabled")))
   p["experimentalMode"] = safe_bool(safe_get(service, "experimentalMode"))
   p["vCruise"] = safe_float(safe_get(service, "vCruise"))
   p["vCruiseCluster"] = safe_float(safe_get(service, "vCruiseCluster"))
@@ -435,7 +454,7 @@ def _radar_lead(lead: Any) -> dict[str, Any] | None:
   if lead is None:
     return None
   return {
-    "status": safe_bool(safe_get(lead, "status")),
+    "status": safe_bool(safe_get(lead, "present", safe_get(lead, "status"))),
     "dRel": safe_float(safe_get(lead, "dRel")),
     "yRel": safe_float(safe_get(lead, "yRel")),
     "vRel": safe_float(safe_get(lead, "vRel")),

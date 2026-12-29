@@ -1,12 +1,12 @@
 "use strict";
 
-// Translation registry — loaded by translations/registry.js + ko/en/zh.js
-const TRANSLATION_REGISTRY = window.CarrotTranslations || { packs: {}, order: ["en", "ko", "zh"] };
+// Translation registry — loaded by translations/registry.js + ko/en/zh/vi.js
+const TRANSLATION_REGISTRY = window.CarrotTranslations || { packs: {}, order: ["en", "ko", "zh", "vi"] };
 const UI_STRINGS = TRANSLATION_REGISTRY.strings || {};
 const ACTION_LABELS = TRANSLATION_REGISTRY.actionLabels || {};
 const ERROR_MESSAGES = TRANSLATION_REGISTRY.errorMessages || {};
 const DRIVE_MODES = TRANSLATION_REGISTRY.driveModes || {};
-const CARROT_WEB_LANGUAGE_CODES = Object.freeze(["en", "ko", "zh"]);
+const CARROT_WEB_LANGUAGE_CODES = Object.freeze(["en", "ko", "zh", "vi"]);
 window.CARROT_WEB_LANGUAGE_CODES = CARROT_WEB_LANGUAGE_CODES;
 
 // Device language options — loaded from the server bootstrap (languages.json).
@@ -18,6 +18,7 @@ window.CarrotDeviceLanguageOptions = Object.freeze(
     : [
         { code: "main_en", name: "English" },
         { code: "main_ko", name: "한국어" },
+        { code: "vi", name: "Tiếng Việt" },
       ]
 );
 
@@ -33,6 +34,8 @@ function normalizeLangCode(raw) {
     main_en: "en",
     "main_zh-chs": "zh",
     "main_zh-cht": "zh",
+    main_vi: "vi",
+    vi_vn: "vi",
   };
   if (deviceAliases[value]) return deviceAliases[value];
   const withoutMainPrefix = value.replace(/^main[_-]/, "");
@@ -40,6 +43,7 @@ function normalizeLangCode(raw) {
   if (value.startsWith("ko")) return "ko";
   if (value.startsWith("zh")) return "zh";
   if (value.startsWith("en")) return "en";
+  if (value.startsWith("vi")) return "vi";
   return "";
 }
 
@@ -254,19 +258,19 @@ function renderUIText() {
   setText("toolsQuickLinkTitle", getUIText("quick_link", "Link"));
   setText("userSettingsTitle", getUIText("section_settings_backup", "Settings"));
   setText("btnDeviceInfo", getUIText("carrot_info", "Carrot Info"));
-  setText("btnGitRemote", "change repository");
-  setText("btnGitBranch", "change branch");
-  setText("btnGitAddRemote", "add remote");
-  setText("btnGitResetRepo", "reset repo");
-  setText("btnDeviceLang", "Device Lang");
-  setText("btnResetCalib", "Reset Calib");
-  setText("btnSendTmuxLog", "capture tmux");
-  setText("btnSendTmuxServerLog", "send tmux");
-  setText("btnInstallRequired", "install flask");
-  setText("btnDeleteVideos", "delete all videos");
-  setText("btnDeleteLogs", "delete all logs");
-  setText("btnRebuildAll", "Rebuild All");
-  setText("btnReboot", "Reboot");
+  setText("btnGitRemote", getUIText("change_repository", "change repository"));
+  setText("btnGitBranch", getUIText("change_branch", "change branch"));
+  setText("btnGitAddRemote", getUIText("add_remote", "add remote"));
+  setText("btnGitResetRepo", getUIText("reset_repo", "reset repo"));
+  setText("btnDeviceLang", getUIText("device_lang", "Device Lang"));
+  setText("btnResetCalib", getUIText("reset_calib", "Reset Calib"));
+  setText("btnSendTmuxLog", getUIText("capture_tmux", "capture tmux"));
+  setText("btnSendTmuxServerLog", getUIText("send_tmux", "send tmux"));
+  setText("btnInstallRequired", getUIText("install_required", "install flask"));
+  setText("btnDeleteVideos", getUIText("delete_all_videos", "delete all videos"));
+  setText("btnDeleteLogs", getUIText("delete_all_logs", "delete all logs"));
+  setText("btnRebuildAll", getUIText("rebuild_all", "Rebuild All"));
+  setText("btnReboot", getUIText("reboot", "Reboot"));
   setText("btnBackupSettings", getUIText("backup", "Backup"));
   setText("btnRestoreSettings", getUIText("restore", "Restore"));
   setText("btnQrBackupSettings", getUIText("qr_backup", "QR Backup"));

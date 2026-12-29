@@ -150,7 +150,10 @@ std::optional<health_t> Panda::get_state() {
 
 std::optional<can_health_t> Panda::get_can_state(uint16_t can_number) {
   can_health_t can_health {0};
-  if (uses_legacy_f4_protocol()) return can_health;
+  // The v1.7.3 F4 ABI has no per-bus 0xc2 health request. Returning a
+  // zero-filled modern structure would falsely claim that those values were
+  // measured, so leave the optional empty and retain only aggregate F4 health.
+  if (uses_legacy_f4_protocol()) return std::nullopt;
   int err = handle->control_read(0xc2, can_number, 0, (unsigned char*)&can_health, sizeof(can_health));
   return err >= 0 ? std::make_optional(can_health) : std::nullopt;
 }

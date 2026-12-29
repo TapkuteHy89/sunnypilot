@@ -6,11 +6,14 @@ from openpilot.selfdrive.ui import UI_BORDER_SIZE
 from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus
 from openpilot.selfdrive.ui.onroad.alert_renderer import AlertRenderer
 from openpilot.selfdrive.ui.onroad.driver_state import DriverStateRenderer
+from openpilot.selfdrive.ui.onroad.carrot_legacy_hud import CarrotLegacyHudRenderer
 from openpilot.selfdrive.ui.onroad.hud_renderer import HudRenderer
 from openpilot.selfdrive.ui.onroad.model_renderer import ModelRenderer
 from openpilot.selfdrive.ui.onroad.cameraview import CameraView
-from openpilot.system.ui.lib.application import gui_app
-from openpilot.common.transformations.camera import DEVICE_CAMERAS, DeviceCameraConfig, view_frame_from_device_frame
+from openpilot.system.ui.lib.application import gui_app, FontWeight
+from openpilot.system.ui.lib.text_draw import draw_text_ui_style
+from openpilot.common.transformations.camera import (DEVICE_CAMERAS, DeviceCameraConfig, get_road_camera_view_zoom,
+                                                     view_frame_from_device_frame)
 from openpilot.common.transformations.orientation import rot_from_euler
 
 if gui_app.sunnypilot_ui():
@@ -33,8 +36,8 @@ BORDER_COLORS = {
   **BORDER_COLORS_SP,
 }
 
-WIDE_CAM_MAX_SPEED = 5.0  # m/s (11 mph)
-ROAD_CAM_MIN_SPEED = 10.0  # m/s (22 mph)
+WIDE_CAM_MAX_SPEED = 10.0  # m/s (22 mph)
+ROAD_CAM_MIN_SPEED = 15.0  # m/s (34 mph)
 INF_POINT = np.array([1000.0, 0.0, 0.0])
 
 
@@ -54,8 +57,10 @@ class AugmentedRoadView(CameraView, AugmentedRoadViewSP):
 
     self.model_renderer = ModelRenderer()
     self._hud_renderer = HudRenderer()
+    self._carrot_supplemental_renderer = CarrotLegacyHudRenderer(supplemental_only=True)
     self.alert_renderer = AlertRenderer()
     self.driver_state_renderer = DriverStateRenderer()
+    self._carrot_font = gui_app.font(FontWeight.CARROT)
 
   def _render(self, rect):
     # Only render when system is started to avoid invalid data access
@@ -91,6 +96,7 @@ class AugmentedRoadView(CameraView, AugmentedRoadViewSP):
     self.model_renderer.render(self._content_rect)
     AugmentedRoadViewSP.update_fade_out_bottom_overlay(self, self._content_rect)
     self._hud_renderer.render(self._content_rect)
+    self._carrot_supplemental_renderer.render(self._content_rect)
     self.alert_renderer.render(self._content_rect)
     self.driver_state_renderer.render(self._content_rect)
 
@@ -100,8 +106,8 @@ class AugmentedRoadView(CameraView, AugmentedRoadViewSP):
     # End clipping region
     rl.end_scissor_mode()
 
-    # Draw colored border based on driving state
-    self._draw_border(rect)
+    # Match the NaviPilot/CarrotPilot frame and diagnostic labels.
+    self._draw_border_carrot(rect)
 
   def _handle_mouse_press(self, _):
     if self._click_callback is not None:
@@ -118,6 +124,92 @@ class AugmentedRoadView(CameraView, AugmentedRoadViewSP):
     border_rect = rl.Rectangle(rect.x + UI_BORDER_SIZE, rect.y + UI_BORDER_SIZE,
                                rect.width - 2 * UI_BORDER_SIZE, rect.height - 2 * UI_BORDER_SIZE)
     rl.draw_rectangle_rounded_lines_ex(border_rect, border_roundness, 10, UI_BORDER_SIZE, border_color)
+
+  def _draw_border_carrot(self, rect: rl.Rectangle):
+    sm = ui_state.sm
+    if not sm.alive.get("carState", False):
+      self._draw_border(rect)
+      return
+
+    car_state = sm["carState"]
+    x, y, w, h = float(rect.x), float(rect.y), float(rect.width), float(rect.height)
+    mid_y = y + h / 2.0
+    gap_half = 100.0
+    thickness = float(UI_BORDER_SIZE)
+    top_h = max(0.0, mid_y - gap_half - y)
+    bottom_y = mid_y + gap_half
+    bottom_h = max(0.0, y + h - bottom_y)
+
+    top_status = UIStatus.OVERRIDE if car_state.steeringPressed else ui_state.status
+    top_color = BORDER_COLORS.get(top_status, BORDER_COLORS[UIStatus.DISENGAGED])
+    bottom_color = BORDER_COLORS.get(ui_state.status, BORDER_COLORS[UIStatus.DISENGAGED])
+
+    rl.draw_rectangle(int(x), int(y), int(w), int(thickness), top_color)
+    rl.draw_rectangle(int(x), int(y), int(thickness), int(top_h), top_color)
+    rl.draw_rectangle(int(x + w - thickness), int(y), int(thickness), int(top_h), top_color)
+    rl.draw_rectangle(int(x), int(bottom_y), int(thickness), int(bottom_h), bottom_color)
+    rl.draw_rectangle(int(x + w - thickness), int(bottom_y), int(thickness), int(bottom_h), bottom_color)
+    rl.draw_rectangle(int(x), int(y + h - thickness), int(w), int(thickness), bottom_color)
+
+    blink_h = 200.0
+    blink_y = mid_y - blink_h / 2.0
+    left_rect = rl.Rectangle(x, blink_y, thickness, blink_h)
+    right_rect = rl.Rectangle(x + w - thickness, blink_y, thickness, blink_h)
+    for blink_rect, active in ((left_rect, car_state.leftBlinker), (right_rect, car_state.rightBlinker)):
+      rl.draw_rectangle_rounded(blink_rect, 0.18, 10, rl.ORANGE if active else rl.BLACK)
+      rl.draw_rectangle_rounded_lines_ex(blink_rect, 0.18, 10, 1.0, top_color)
+
+    car_name = ui_state.params.get("CarName") or ""
+    try:
+      if sm.alive.get("carParams", False) and sm["carParams"].openpilotLongitudinalControl:
+        car_name += " - OP Long"
+    except Exception:
+      pass
+
+    top_center = str(getattr(car_state, "logCarrot", "") or "")
+    top_right_parts = []
+    try:
+      if sm.alive.get("liveDelay", False):
+        live_delay = sm["liveDelay"]
+        top_right_parts.append(f"LD[{live_delay.calPerc:.0f}%,{live_delay.lateralDelay:.2f}]")
+    except Exception:
+      pass
+    try:
+      if sm.alive.get("liveTorqueParameters", False):
+        ltp = sm["liveTorqueParameters"]
+        top_right_parts.append(f"LT[{ltp.calPerc:.0f}%,{'ON' if ltp.liveValid else 'OFF'}]")
+    except Exception:
+      pass
+    try:
+      if sm.alive.get("liveParameters", False):
+        top_right_parts.append(f"SR({sm['liveParameters'].steerRatio:.1f})")
+    except Exception:
+      pass
+    try:
+      ds = sm["deviceState"]
+      cpu_temps = list(ds.cpuTempC)
+      cpu_temp = sum(cpu_temps) / len(cpu_temps) if cpu_temps else 0.0
+      top_right_parts.append(f"MEM:{int(ds.memoryUsagePercent)}% DISK:{100.0 - float(ds.freeSpacePercent):.0f}% CPU:{cpu_temp:.0f}°")
+    except Exception:
+      pass
+
+    bottom_center = ""
+    try:
+      bottom_center = str(getattr(sm["lateralPlan"], "latDebugText", "") or "")
+    except Exception:
+      pass
+    bottom_left = ui_state.params.get("GitBranch") or ""
+    bottom_right = ui_state.params.get("NetworkAddress") or ""
+
+    font_size = 30.0
+    text_y = y + 2.0
+    bottom_text_y = y + h - font_size - 2.0
+    draw_text_ui_style(top_center, x + w / 2.0, text_y, font_size, rl.WHITE, font=self._carrot_font, align="center_top", y_offset=0.0)
+    draw_text_ui_style(car_name, x + 30.0, text_y, font_size, rl.WHITE, font=self._carrot_font, align="left_top", y_offset=0.0)
+    draw_text_ui_style(", ".join(top_right_parts), x + w - 30.0, text_y, font_size, rl.WHITE, font=self._carrot_font, align="right_top", y_offset=0.0)
+    draw_text_ui_style(bottom_center, x + w / 2.0, bottom_text_y, font_size, rl.WHITE, font=self._carrot_font, align="center_top", y_offset=0.0)
+    draw_text_ui_style(bottom_left, x + 30.0, bottom_text_y, font_size, rl.WHITE, font=self._carrot_font, align="left_top", y_offset=0.0)
+    draw_text_ui_style(bottom_right, x + w - 30.0, bottom_text_y, font_size, rl.WHITE, font=self._carrot_font, align="right_top", y_offset=0.0)
 
   def _switch_stream_if_needed(self, sm):
     if sm['carParams'].openpilotLongitudinalControl and WIDE_CAM in self.available_streams:
@@ -174,7 +266,8 @@ class AugmentedRoadView(CameraView, AugmentedRoadViewSP):
     is_wide_camera = self.stream_type == WIDE_CAM
     intrinsic = device_camera.wide_road.intrinsics if is_wide_camera else device_camera.narrow_road.intrinsics
     calibration = self.view_from_wide_calib if is_wide_camera else self.view_from_calib
-    zoom = 2.0 if is_wide_camera else 1.1
+    camera = device_camera.wide_road if is_wide_camera else device_camera.narrow_road
+    zoom = get_road_camera_view_zoom(camera, is_wide_camera)
 
     # Calculate transforms for vanishing point
     calib_transform = intrinsic @ calibration

@@ -2,6 +2,7 @@ import subprocess
 import time
 import datetime
 from openpilot.common.time_helpers import system_time_valid
+from openpilot.selfdrive.ui.layouts.settings.mi8_ota import Mi8OtaSettings, UNIT
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.system.ui.lib.multilang import tr, trn
@@ -55,6 +56,14 @@ class SoftwareLayout(Widget):
   def __init__(self):
     super().__init__()
 
+    self._mi8_ota = Mi8OtaSettings(button_item, text_item, ui_state.is_offroad, self._confirm_mi8_ota) if UNIT.is_file() else None
+    if self._mi8_ota is not None:
+      self._scroller = Scroller([
+        *self._mi8_ota.items,
+        button_item(lambda: tr("Uninstall"), lambda: tr("UNINSTALL"), callback=self._on_uninstall),
+      ], line_separator=True, spacing=0)
+      return
+
     self._onroad_label = ListItem(lambda: tr("Updates are only downloaded while the car is off."))
     self._version_item = text_item(lambda: tr("Current Version"), ui_state.params.get("UpdaterCurrentDescription") or "")
     self._download_btn = button_item(lambda: tr("Download"), lambda: tr("CHECK"), callback=self._on_download_update)
@@ -89,6 +98,10 @@ class SoftwareLayout(Widget):
     self._scroller.render(rect)
 
   def _update_state(self):
+    if self._mi8_ota is not None:
+      self._mi8_ota.update()
+      return
+
     # Show/hide onroad warning
     self._onroad_label.set_visible(ui_state.is_onroad())
 
@@ -152,6 +165,13 @@ class SoftwareLayout(Widget):
       self._install_btn.action_item.set_enabled(True)
     else:
       self._install_btn.set_visible(False)
+
+  def _confirm_mi8_ota(self, install):
+    def confirmed(result):
+      if result == DialogResult.CONFIRM:
+        install()
+
+    gui_app.push_widget(ConfirmDialog("Về số P và giữ phanh trong khi bắt đầu cài đặt.", "Cài đặt", callback=confirmed))
 
   def _on_download_update(self):
     # Check if we should start checking or start downloading

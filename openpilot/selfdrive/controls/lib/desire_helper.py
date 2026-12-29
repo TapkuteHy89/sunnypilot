@@ -18,121 +18,96 @@ TURN_DESIRES = {
   TurnDirection.turnRight: log.Desire.turnRight,
 }
 
-ATC_TURN_TYPES = ("turn left", "turn right")
-ATC_LANE_CHANGE_TYPES = ("fork left", "fork right", "atc left", "atc right")
-ATC_TYPES = ATC_TURN_TYPES + ATC_LANE_CHANGE_TYPES
-VIRTUAL_BLINKER_NONE = 0
-VIRTUAL_BLINKER_LEFT = 1
-VIRTUAL_BLINKER_RIGHT = 2
+NAV_TURN_TYPES = {
+  "turn left": (TurnDirection.turnLeft, 1),
+  "turn right": (TurnDirection.turnRight, 2),
+}
+NAV_TURN_CONFIRM_FRAMES = 3
+NAV_TURN_MAX_DISTANCE = 100
 
 class DesireHelper:
-  def __init__(self):
+  def __init__(self, *, require_fresh_nudge=False):
     self.lane_change_state = LaneChangeState.off
     self.lane_change_direction = LaneChangeDirection.none
     self.lane_change_timer = 0.0
     self.prev_one_blinker = False
+    self.require_fresh_nudge = require_fresh_nudge
+    self.wait_for_nudge_release = False
     self.desire = log.Desire.none
-    self.alc = AutoLaneChangeController(self)
+    self.alc = AutoLaneChangeController(self, nudge_only=require_fresh_nudge)
     self.lane_turn_controller = LaneTurnController(self)
     self.lane_turn_direction = TurnDirection.none
-    self.carrot_atc_active = False
-    self.carrot_cmd_index_last = 0
-    self.carrot_virtual_blinker = VIRTUAL_BLINKER_NONE
-    self.carrot_lane_change_count = 0
-    self.carrot_atc_type = ""
-    self.carrot_atc_conflict = False
+    self.nav_turn_candidate = TurnDirection.none
+    self.nav_turn_candidate_frames = 0
+    self.turn_frames = 0
+    self.turn_repulse = 98
+
+  def _get_navigation_turn_direction(self, carrot_man, carstate, lateral_active):
+    """Convert a confirmed low-speed OSM turn into a model turn desire."""
+    turn = NAV_TURN_TYPES.get(str(carrot_man.atcType)) if carrot_man is not None else None
+    if turn is None:
+      requested = TurnDirection.none
+    else:
+      requested, expected_turn_info = turn
+    distance = int(carrot_man.xDistToTurn) if carrot_man is not None else 0
+    route_valid = (carrot_man is not None and bool(carrot_man.navigationActive) and
+                   distance > 0 and distance <= NAV_TURN_MAX_DISTANCE and
+                   int(carrot_man.xTurnInfo) == expected_turn_info) if turn is not None else False
+    if (not lateral_active or not route_valid or carstate.brakePressed or
+        carstate.vEgo >= LANE_CHANGE_SPEED_MIN):
+      self.nav_turn_candidate = TurnDirection.none
+      self.nav_turn_candidate_frames = 0
+      return TurnDirection.none
+
+    physical_left = bool(carstate.leftBlinker)
+    physical_right = bool(carstate.rightBlinker)
+    if (physical_left and physical_right) or (requested == TurnDirection.turnLeft and physical_right) or \
+       (requested == TurnDirection.turnRight and physical_left):
+      self.nav_turn_candidate = TurnDirection.none
+      self.nav_turn_candidate_frames = 0
+      return TurnDirection.none
+
+    if (requested == TurnDirection.turnLeft and (carstate.leftBlindspot or
+                                                  (carstate.steeringPressed and carstate.steeringTorque < 0))) or \
+       (requested == TurnDirection.turnRight and (carstate.rightBlindspot or
+                                                   (carstate.steeringPressed and carstate.steeringTorque > 0))):
+      self.nav_turn_candidate = TurnDirection.none
+      self.nav_turn_candidate_frames = 0
+      return TurnDirection.none
+
+    if requested != self.nav_turn_candidate:
+      self.nav_turn_candidate = requested
+      self.nav_turn_candidate_frames = 1
+    else:
+      self.nav_turn_candidate_frames += 1
+    return requested if self.nav_turn_candidate_frames >= NAV_TURN_CONFIRM_FRAMES else TurnDirection.none
 
   @staticmethod
-  def get_lane_change_direction(CS):
-    return LaneChangeDirection.left if CS.leftBlinker else LaneChangeDirection.right
+  def get_lane_change_direction(left_blinker):
+    return LaneChangeDirection.left if left_blinker else LaneChangeDirection.right
 
-  def _get_effective_direction(self, carstate):
-    """Give a physical one-sided blinker priority over navigation."""
-    if carstate.leftBlinker != carstate.rightBlinker:
-      return self.get_lane_change_direction(carstate)
-    if self.carrot_virtual_blinker == VIRTUAL_BLINKER_LEFT:
-      return LaneChangeDirection.left
-    if self.carrot_virtual_blinker == VIRTUAL_BLINKER_RIGHT:
-      return LaneChangeDirection.right
-    return self.get_lane_change_direction(carstate)
-
-  def _reset_carrot_atc(self):
-    self.carrot_atc_active = False
-    self.carrot_virtual_blinker = VIRTUAL_BLINKER_NONE
-    self.carrot_lane_change_count = 0
-    self.carrot_atc_type = ""
-    self.carrot_atc_conflict = False
-
-  def _update_carrot_atc(self, carrot_man, carstate, physical_blinker):
-    """Translate guarded Carrot navigation/voice requests into a virtual blinker."""
-    if carrot_man is None:
-      self._reset_carrot_atc()
-      return False
-
-    self.carrot_lane_change_count = max(0, self.carrot_lane_change_count - 1)
-    atc_type = str(carrot_man.atcType)
-    type_changed = atc_type != self.carrot_atc_type
-
-    if carrot_man.carrotCmdIndex != self.carrot_cmd_index_last:
-      self.carrot_cmd_index_last = carrot_man.carrotCmdIndex
-      if carrot_man.carrotCmd in ("LANECHANGE", "OVERTAKE") and carrot_man.carrotArg in ("LEFT", "RIGHT"):
-        self.carrot_virtual_blinker = VIRTUAL_BLINKER_LEFT if carrot_man.carrotArg == "LEFT" else VIRTUAL_BLINKER_RIGHT
-        self.carrot_lane_change_count = max(1, int(0.2 / DT_MDL))
-
-    if self.carrot_lane_change_count > 0:
-      virtual_blinker = self.carrot_virtual_blinker
-    elif atc_type in ATC_TYPES:
-      virtual_blinker = VIRTUAL_BLINKER_LEFT if "left" in atc_type else VIRTUAL_BLINKER_RIGHT
-    else:
-      virtual_blinker = VIRTUAL_BLINKER_NONE
-      self.carrot_atc_conflict = False
-
-    driver_opposes_atc = (physical_blinker != VIRTUAL_BLINKER_NONE and
-                          virtual_blinker != VIRTUAL_BLINKER_NONE and
-                          physical_blinker != virtual_blinker)
-    steering_opposes_atc = (
-      virtual_blinker == VIRTUAL_BLINKER_LEFT and carstate.steeringPressed and carstate.steeringTorque < 0
-    ) or (
-      virtual_blinker == VIRTUAL_BLINKER_RIGHT and carstate.steeringPressed and carstate.steeringTorque > 0
-    )
-    if driver_opposes_atc or steering_opposes_atc:
-      self.carrot_atc_conflict = True
-
-    # Match the author's path: ignore the first model frame of a route-type transition.
-    route_transition = type_changed and atc_type in ATC_TYPES and self.carrot_lane_change_count == 0
-    if self.carrot_atc_conflict or route_transition:
-      virtual_blinker = VIRTUAL_BLINKER_NONE
-
-    self.carrot_atc_type = atc_type
-    self.carrot_virtual_blinker = virtual_blinker
-    self.carrot_atc_active = virtual_blinker != VIRTUAL_BLINKER_NONE
-    return self.carrot_atc_active and atc_type in ATC_TURN_TYPES
-
-  def update(self, carstate, lateral_active, lane_change_prob, carrot_man=None,
-             left_edge_detected=False, right_edge_detected=False):
+  def update(self, carstate, lateral_active, lane_change_prob, left_edge_detected=False, right_edge_detected=False,
+             external_blinker=0, carrot_man=None):
     self.alc.update_params()
     self.lane_turn_controller.update_params()
     v_ego = carstate.vEgo
-    physical_one_blinker = carstate.leftBlinker != carstate.rightBlinker
-    physical_blinker = VIRTUAL_BLINKER_NONE
-    if physical_one_blinker:
-      physical_blinker = VIRTUAL_BLINKER_LEFT if carstate.leftBlinker else VIRTUAL_BLINKER_RIGHT
-    atc_turn_active = self._update_carrot_atc(carrot_man, carstate, physical_blinker)
-    one_blinker = physical_one_blinker or self.carrot_atc_active
+    # BAIC arms Nudge only from the vehicle's turn signals.
+    if self.require_fresh_nudge:
+      external_blinker = 0
+    has_stock_blinker = carstate.leftBlinker or carstate.rightBlinker
+    left_blinker = carstate.leftBlinker if has_stock_blinker else external_blinker == 1
+    right_blinker = carstate.rightBlinker if has_stock_blinker else external_blinker == 2
+    one_blinker = left_blinker != right_blinker
     below_lane_change_speed = v_ego < LANE_CHANGE_SPEED_MIN
-    if atc_turn_active:
-      below_lane_change_speed = True
 
     # Lane turn controller update
     self.lane_turn_controller.update_lane_turn(blindspot_left=carstate.leftBlindspot, blindspot_right=carstate.rightBlindspot,
                                                left_blinker=carstate.leftBlinker, right_blinker=carstate.rightBlinker, v_ego=v_ego)
-    if not lateral_active:
-      self.lane_turn_direction = TurnDirection.none
-    elif atc_turn_active:
-      self.lane_turn_direction = (TurnDirection.turnLeft if self.carrot_virtual_blinker == VIRTUAL_BLINKER_LEFT
-                                  else TurnDirection.turnRight)
-    else:
-      self.lane_turn_direction = self.lane_turn_controller.get_turn_direction()
+    self.lane_turn_direction = self.lane_turn_controller.get_turn_direction()
+    if not self.require_fresh_nudge:
+      nav_turn_direction = self._get_navigation_turn_direction(carrot_man, carstate, lateral_active)
+      if nav_turn_direction != TurnDirection.none:
+        self.lane_turn_direction = nav_turn_direction
 
     if not lateral_active or self.lane_change_timer > LANE_CHANGE_TIME_MAX or self.alc.lane_change_set_timer == AutoLaneChangeMode.OFF:
       self.lane_change_state = LaneChangeState.off
@@ -143,26 +118,37 @@ class DesireHelper:
         self.lane_change_state = LaneChangeState.preLaneChange
         self.lane_change_timer = 0.0
         # Initialize lane change direction to prevent UI alert flicker
-        self.lane_change_direction = self._get_effective_direction(carstate)
+        self.lane_change_direction = self.get_lane_change_direction(left_blinker)
+        self.wait_for_nudge_release = self.require_fresh_nudge and carstate.steeringPressed
 
       elif self.lane_change_state == LaneChangeState.preLaneChange:
         # Update lane change direction
-        self.lane_change_direction = self._get_effective_direction(carstate)
+        direction = self.get_lane_change_direction(left_blinker)
+        if direction != self.lane_change_direction:
+          self.wait_for_nudge_release = self.require_fresh_nudge and carstate.steeringPressed
+        self.lane_change_direction = direction
 
-        torque_applied = carstate.steeringPressed and \
+        # BAIC route 1ce: load present before the blinker was enough to start
+        # a nudge lane change. Wait for an observed release before rearming.
+        if not carstate.steeringPressed:
+          self.wait_for_nudge_release = False
+        torque_applied = not self.wait_for_nudge_release and carstate.steeringPressed and \
                          ((carstate.steeringTorque > 0 and self.lane_change_direction == LaneChangeDirection.left) or
                           (carstate.steeringTorque < 0 and self.lane_change_direction == LaneChangeDirection.right))
 
-        blindspot_detected = (((carstate.leftBlindspot or left_edge_detected) and self.lane_change_direction == LaneChangeDirection.left) or
-                              ((carstate.rightBlindspot or right_edge_detected) and self.lane_change_direction == LaneChangeDirection.right))
+        blindspot_detected = ((carstate.leftBlindspot and self.lane_change_direction == LaneChangeDirection.left) or
+                              (carstate.rightBlindspot and self.lane_change_direction == LaneChangeDirection.right))
 
-        self.alc.update_lane_change(blindspot_detected, carstate.brakePressed)
+        edge_detected = ((left_edge_detected and self.lane_change_direction == LaneChangeDirection.left) or
+                         (right_edge_detected and self.lane_change_direction == LaneChangeDirection.right))
+
+        self.alc.update_lane_change(blindspot_detected, edge_detected, carstate.brakePressed, torque_applied)
 
         if not one_blinker or below_lane_change_speed:
           self.lane_change_state = LaneChangeState.off
           self.lane_change_direction = LaneChangeDirection.none
           self.lane_change_timer = 0.0
-        elif (torque_applied or self.alc.auto_lane_change_allowed) and not blindspot_detected:
+        elif (torque_applied or self.alc.auto_lane_change_allowed) and not self.alc.lane_change_blocked:
           self.lane_change_state = LaneChangeState.laneChangeStarting
           self.lane_change_timer = 0.0
 
@@ -173,7 +159,8 @@ class DesireHelper:
           self.lane_change_timer = 0.0
           if one_blinker:
             self.lane_change_state = LaneChangeState.preLaneChange
-            self.lane_change_direction = self._get_effective_direction(carstate)
+            self.lane_change_direction = self.get_lane_change_direction(left_blinker)
+            self.wait_for_nudge_release = self.require_fresh_nudge and carstate.steeringPressed
           else:
             self.lane_change_state = LaneChangeState.off
             self.lane_change_direction = LaneChangeDirection.none
@@ -181,8 +168,10 @@ class DesireHelper:
     self.prev_one_blinker = one_blinker and lateral_active
 
     if self.lane_turn_direction != TurnDirection.none:
-      self.desire = TURN_DESIRES[self.lane_turn_direction]
+      self.turn_frames += 1
+      self.desire = TURN_DESIRES[self.lane_turn_direction] if self.turn_frames % self.turn_repulse else log.Desire.none
     else:
+      self.turn_frames = 0
       self.desire = log.Desire.none
       if self.lane_change_state == LaneChangeState.laneChangeStarting:
         if self.lane_change_direction == LaneChangeDirection.left:

@@ -11,6 +11,7 @@ from openpilot.common.basedir import BASEDIR
 from openpilot.common.params import Params
 from openpilot.common.hardware import HARDWARE
 from openpilot.common.swaglog import cloudlog
+from openpilot.selfdrive.pandad.mi8_firmware import configure_mi8_legacy_panda_firmware_guard
 
 from openpilot.sunnypilot.selfdrive.pandad.rivian_long_flasher import flash_rivian_long
 
@@ -99,12 +100,14 @@ def main() -> None:
     mi8_hardware = False
 
   if mi8_hardware:
+    expected_signature = configure_mi8_legacy_panda_firmware_guard()
+    cloudlog.event("pandad.mi8_legacy_panda_firmware_guard", mode="read_only_fail_closed",
+                   expectedSignature=expected_signature[:16])
     while not do_exit:
       panda_serials = Panda.list()
       if len(panda_serials) == 1:
-        cloudlog.info(f"Mi8 external Panda found, connecting without firmware update: {panda_serials}")
+        cloudlog.info(f"Mi8 external Panda found, verifying firmware before connecting: {panda_serials}")
         os.environ['MANAGER_DAEMON'] = 'pandad'
-        os.environ['BOARDD_SKIP_FW_CHECK'] = '1'
         process = subprocess.Popen(["./pandad", panda_serials[0]], cwd=os.path.join(BASEDIR, "openpilot/selfdrive/pandad"))
         process.wait()
       else:

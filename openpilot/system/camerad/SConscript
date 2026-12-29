@@ -10,6 +10,6 @@ if arch != "Darwin":
   mi8_env['CXX'] = '/usr/bin/clang++'
   mi8_env.Append(CXXFLAGS=['-std=gnu++20'])
   camera_obj = mi8_env.Object(['cameras/camera_qcom2.cc', 'cameras/camera_common.cc', 'cameras/spectra.cc',
-                               'cameras/cdm.cc', 'sensors/imx363.cc', 'sensors/s5k3m3.cc'])
+                               'cameras/cdm.cc', 'sensors/imx363.cc', 'sensors/s5k3m3.cc', 'sensors/s5k3t1.cc'])
   camerad_mi8 = mi8_env.Program('camerad_mi8', ['main.cc', camera_obj], LIBS=libs)
   Alias('camerad', camerad_mi8)

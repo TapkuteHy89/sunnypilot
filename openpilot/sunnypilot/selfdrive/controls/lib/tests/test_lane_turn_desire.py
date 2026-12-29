@@ -84,11 +84,11 @@ class DummyCarState:
 
 
 class DummyCarrotMan:
-  def __init__(self, atc_type="none", cmd_index=0, cmd="", arg=""):
-    self.atcType = atc_type
-    self.carrotCmdIndex = cmd_index
-    self.carrotCmd = cmd
-    self.carrotArg = arg
+  def __init__(self, atcType="turn left", xTurnInfo=1, xDistToTurn=40, navigationActive=True):
+    self.atcType = atcType
+    self.xTurnInfo = xTurnInfo
+    self.xDistToTurn = xDistToTurn
+    self.navigationActive = navigationActive
 
 
 def set_lane_turn_params():
@@ -98,6 +98,46 @@ def set_lane_turn_params():
 
 
 class TestDesireHelperIntegration(OpenpilotTestCase):
+  def test_external_blinker_requests_lane_change_but_not_low_speed_lane_turn(self):
+    dh = DesireHelper()
+    dh.alc.lane_change_set_timer = AutoLaneChangeMode.NUDGE
+    carstate = DummyCarState(vEgo=15)
+    dh.update(carstate, True, 1.0, external_blinker=1)
+    assert dh.lane_change_state == LaneChangeState.preLaneChange
+    assert dh.lane_change_direction == LaneChangeDirection.left
+    assert dh.lane_turn_direction == TurnDirection.none
+
+  @parameterized.expand([
+    (DummyCarrotMan("turn left", 1), TurnDirection.turnLeft, log.Desire.turnLeft),
+    (DummyCarrotMan("turn right", 2), TurnDirection.turnRight, log.Desire.turnRight),
+  ])
+  def test_confirmed_osm_turn_sets_model_desire_without_lane_turn_param(self, carrot_man, expected_direction, expected_desire):
+    dh = DesireHelper()
+    carstate = DummyCarState(vEgo=5)
+    for _ in range(3):
+      dh.update(carstate, True, 0.0, carrot_man=carrot_man)
+    assert dh.lane_turn_direction == expected_direction
+    assert dh.desire == expected_desire
+
+  @parameterized.expand([
+    (DummyCarrotMan("turn left prepare", 1), DummyCarState(vEgo=5)),
+    (DummyCarrotMan("fork left", 3), DummyCarState(vEgo=5)),
+    (DummyCarrotMan("turn left", 2), DummyCarState(vEgo=5)),
+    (DummyCarrotMan("turn left", 1, xDistToTurn=0), DummyCarState(vEgo=5)),
+    (DummyCarrotMan("turn left", 1, navigationActive=False), DummyCarState(vEgo=5)),
+    (DummyCarrotMan("turn left", 1), DummyCarState(vEgo=5, rightBlinker=True)),
+    (DummyCarrotMan("turn left", 1), DummyCarState(vEgo=5, leftBlindspot=True)),
+    (DummyCarrotMan("turn left", 1), DummyCarState(vEgo=5, steeringPressed=True, steeringTorque=-1)),
+    (DummyCarrotMan("turn left", 1), DummyCarState(vEgo=5, brakePressed=True)),
+    (DummyCarrotMan("turn left", 1), DummyCarState(vEgo=9)),
+  ])
+  def test_unsafe_or_unconfirmed_osm_turn_does_not_set_turn_desire(self, carrot_man, carstate):
+    dh = DesireHelper()
+    for _ in range(5):
+      dh.update(carstate, True, 0.0, carrot_man=carrot_man)
+    assert dh.lane_turn_direction == TurnDirection.none
+    assert dh.desire == log.Desire.none
+
   @parameterized.expand([
     # Lane turn desire overrides lane change desire
     (DummyCarState(vEgo=5, leftBlinker=True, rightBlinker=False, leftBlindspot=False, rightBlindspot=False), True, 1.0,
@@ -130,40 +170,3 @@ class TestDesireHelperIntegration(OpenpilotTestCase):
     assert dh.lane_change_state == LaneChangeState.preLaneChange
     assert dh.lane_change_direction == LaneChangeDirection.left
     assert dh.desire == log.Desire.none
-
-  def test_carrot_turn_filters_transition_then_steers(self, set_lane_turn_params):
-    dh = DesireHelper()
-    dh.alc.lane_change_set_timer = AutoLaneChangeMode.NUDGE
-    carstate = DummyCarState(vEgo=12)
-    carrot = DummyCarrotMan(atc_type="turn left")
-
-    dh.update(carstate, True, 1.0, carrot_man=carrot)
-    assert dh.desire == log.Desire.none
-    dh.update(carstate, True, 1.0, carrot_man=carrot)
-    assert dh.desire == log.Desire.turnLeft
-
-  def test_physical_blinker_conflict_latches_until_route_clears(self, set_lane_turn_params):
-    dh = DesireHelper()
-    dh.alc.lane_change_set_timer = AutoLaneChangeMode.NUDGE
-    carstate = DummyCarState(vEgo=12, rightBlinker=True)
-    carrot = DummyCarrotMan(atc_type="turn left")
-
-    for _ in range(3):
-      dh.update(carstate, True, 1.0, carrot_man=carrot)
-    assert dh.desire != log.Desire.turnLeft
-
-    dh.update(carstate, True, 1.0, carrot_man=DummyCarrotMan())
-    carstate.rightBlinker = False
-    dh.update(carstate, True, 1.0, carrot_man=carrot)
-    dh.update(carstate, True, 1.0, carrot_man=carrot)
-    assert dh.desire == log.Desire.turnLeft
-
-  def test_remote_lane_change_command_has_short_hold(self, set_lane_turn_params):
-    dh = DesireHelper()
-    dh.alc.lane_change_set_timer = AutoLaneChangeMode.NUDGE
-    carstate = DummyCarState(vEgo=15, steeringPressed=True, steeringTorque=1)
-    carrot = DummyCarrotMan(cmd_index=1, cmd="LANECHANGE", arg="LEFT")
-
-    dh.update(carstate, True, 1.0, carrot_man=carrot)
-    assert dh.lane_change_direction == LaneChangeDirection.left
-    assert dh.carrot_atc_active

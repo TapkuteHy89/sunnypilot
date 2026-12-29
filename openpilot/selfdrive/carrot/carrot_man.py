@@ -24,7 +24,11 @@ from openpilot.sunnypilot.navd.helpers import Coordinate
 from opendbc.car.common.conversions import Conversions as CV
 
 from openpilot.selfdrive.carrot.carrot_serv import CarrotServ
-from openpilot.selfdrive.carrot.route_geometry import find_osm_turn, resample_polyline
+from openpilot.selfdrive.carrot.route_geometry import (external_route_blocks_fallback,
+                                                       external_route_should_be_active, find_osm_turn,
+                                                       resample_polyline, should_republish_external_route,
+                                                       store_external_route_destination)
+from openpilot.common.swaglog import cloudlog
 
 from openpilot.common.realtime import DT_MDL
 
@@ -194,8 +198,16 @@ class CarrotMan:
     self.params = UnifiedParams()
     self.sys_params = Params()
     self.params_memory = Params("/dev/shm/params")
-    self.sm = messaging.SubMaster(['deviceState', 'carState', 'controlsState', 'longitudinalPlan', 'modelV2', 'selfdriveState', 'carControl', 'navRoute', 'liveLocationKalman', 'navInstruction', 'radarState'])
-    self.pm = messaging.PubMaster(['carrotMan', "navRoute", "navInstructionCarrot"])
+    self.native_navigation_enabled = self.sys_params.get_bool("NavigationEnabled")
+    sub_services = ['deviceState', 'carState', 'controlsState', 'longitudinalPlan', 'modelV2', 'selfdriveState',
+                    'carControl', 'liveLocationKalman', 'radarState']
+    pub_services = ['carrotMan', 'navInstructionCarrot']
+    if self.native_navigation_enabled:
+      sub_services += ['navRoute', 'navInstruction']
+    else:
+      pub_services += ['navRoute', 'navInstruction']
+    self.sm = messaging.SubMaster(sub_services)
+    self.pm = messaging.PubMaster(pub_services)
 
     self.carrot_serv = CarrotServ()
     self.web_interface = WebInterface(self, port=8088)
@@ -227,6 +239,20 @@ class CarrotMan:
     self.curvatureFilter = MyMovingAverage(20)
     self.carrot_curve_speed_params()
 
+    # Route state must exist before either the TCP receiver or the 10 Hz
+    # publisher thread can access it.
+    self.route_lock = threading.Lock()
+    self.navi_points = []
+    self.navi_points_start_index = 0
+    self.navi_points_active = False
+    self.navd_active = False
+    self.route_source = "none"
+    self.external_route_pending_until = 0.0
+    self.osm_route_raw = None
+    self.ignore_nav_route_until = 0.0
+    self.active_carrot_last = False
+    self.is_metric = self.params.get_bool("IsMetric")
+
     self.carrot_zmq_thread = threading.Thread(target=self.carrot_cmd_zmq, args=[])
     self.carrot_zmq_thread.daemon = True
     self.carrot_zmq_thread.start()
@@ -241,18 +267,6 @@ class CarrotMan:
 
     self.is_running = True
     threading.Thread(target=self.broadcast_version_info).start()
-
-    self.navi_points = []
-    self.navi_points_start_index = 0
-    self.navi_points_active = False
-    self.navd_active = False
-    self.route_source = "none"
-    self.osm_route_raw = None
-    self.ignore_nav_route_until = 0.0
-
-    self.active_carrot_last = False
-
-    self.is_metric = self.params.get_bool("IsMetric")
 
   #new
   def get_radar_data(self):
@@ -400,7 +414,7 @@ class CarrotMan:
         self.sm.update(0)
         self.get_data_amap_navi() #new
         self.amap_navi.update_navi_carstate(self.sm)  # new
-        if self.sm.updated['navRoute'] and time.monotonic() >= self.ignore_nav_route_until:
+        if self.native_navigation_enabled and self.sm.updated['navRoute'] and time.monotonic() >= self.ignore_nav_route_until:
           self.route_source = "navd"
           self.send_routes(self.sm['navRoute'].coordinates, True)
         if frame % OSM_ROUTE_POLL_FRAMES == 0:
@@ -410,10 +424,14 @@ class CarrotMan:
         vturn_speed = self.carrot_curve_speed(self.sm)
         coords, distances, route_speed = self.carrot_navi_route()
         self.update_osm_maneuver(coords, distances)
+        if should_republish_external_route(frame, self.native_navigation_enabled,
+                                           self.navi_points_active, self.route_source):
+          self.republish_current_route()
 
         #print("coords=", coords)
         #print("curvatures=", curvatures)
-        self.carrot_serv.update_navi(remote_ip, self.sm, self.pm, vturn_speed, coords, distances, route_speed)
+        self.carrot_serv.update_navi(remote_ip, self.sm, self.pm, vturn_speed, coords, distances, route_speed,
+                                     publish_canonical_navigation=not self.native_navigation_enabled)
 
         if frame % 20 == 0 or remote_addr is not None:
           try:
@@ -440,11 +458,6 @@ class CarrotMan:
             if remote_addr is None:
               if (self.carrot_serv.showDebugLog & 32) > 0:
                 print(f"Broadcasting: {self.broadcast_ip}:{msg}")
-              if not self.navd_active:
-                #print("clear path_points: navd_active: ", self.navd_active)
-                self.navi_points = []
-                self.navi_points_active = False
-
           except Exception as e:
             if self.connection:
               self.connection.close()
@@ -463,18 +476,25 @@ class CarrotMan:
 
   def carrot_navi_route(self):
 
-    if self.carrot_serv.active_carrot > 1:
-      if False and self.navd_active:  # mabox always active
-        self.navd_active = False
-        self.params.remove("NavDestination")
-    if not self.navi_points_active or (self.carrot_serv.active_carrot <= 1 and not self.navd_active):
+    # TCP ACK means the route was decoded and cached, not that its guidance
+    # lease is active.  Promote it only after the matching UDP navigation
+    # heartbeat becomes valid.
+    if (self.route_source == "external" and
+        external_route_should_be_active(bool(self.navi_points), self.carrot_serv.navigation_valid,
+                                        self.carrot_serv.navigation_source)):
+      self.navi_points_active = True
+      self.external_route_pending_until = 0.0
+    external_route_expired = self.route_source == "external" and not self.carrot_serv.navigation_valid
+    if not self.navi_points_active or external_route_expired:
       #print(f"navi_points_active: {self.navi_points_active}, active_carrot: {self.carrot_serv.active_carrot}")
       if self.navi_points_active:
-        print("navi_points_active: ", self.navi_points_active, "active_carrot: ", self.carrot_serv.active_carrot, "navd_active: ", self.navd_active)
+        print("Clearing inactive route:", self.route_source)
         #haversine_cache.clear()
         #curvature_cache.clear()
         self.navi_points = []
         self.navi_points_active = False
+        self.route_source = "none"
+        self.external_route_pending_until = 0.0
         if self.active_carrot_last > 1:
           #self.params.remove("NavDestination")
           pass
@@ -955,7 +975,17 @@ class CarrotMan:
 
     msg = messaging.new_message('navRoute', valid=True)
     msg.navRoute.coordinates = coords
-    self.pm.send('navRoute', msg)
+    if not self.native_navigation_enabled:
+      self.pm.send('navRoute', msg)
+
+  def republish_current_route(self):
+    """Republish the retained external route so a restarted mapsd recovers."""
+    with self.route_lock:
+      coords = [{"longitude": lon, "latitude": lat} for lon, lat in self.navi_points]
+    if len(coords) < 2:
+      return
+    self.send_routes(coords)
+    cloudlog.event("carrot.external_route_republished", source=self.route_source, points=len(coords))
 
   def update_osm_route(self):
     """Activate mapd's local route only when no phone route is currently usable."""
@@ -983,7 +1013,9 @@ class CarrotMan:
 
       # A valid NaviPilot/Google route keeps priority. If it sends a new route
       # on TCP 7709, carrot_route() replaces the OSM fallback immediately.
-      if self.route_source in ("external", "navd") and self.navi_points_active:
+      external_has_priority = self.route_source == "external" and external_route_blocks_fallback(
+        self.navi_points_active, bool(self.navi_points), time.monotonic(), self.external_route_pending_until)
+      if external_has_priority or (self.route_source == "navd" and self.navi_points_active):
         return
       if route_raw == self.osm_route_raw and self.route_source == "osm":
         return
@@ -1084,11 +1116,14 @@ class CarrotMan:
                 coord = Coordinate.from_mapbox_tuple((x, y))
                 points.append(coord)
               coords = [c.as_dict() for c in points]
-              self.navi_points = navi_points
-              self.navi_points_start_index = 0
-              self.navi_points_active = bool(navi_points)
-              self.navd_active = False
-              self.route_source = "external"
+              with self.route_lock:
+                self.navi_points = navi_points
+                self.navi_points_start_index = 0
+                self.navi_points_active = external_route_should_be_active(
+                  bool(navi_points), self.carrot_serv.navigation_valid, self.carrot_serv.navigation_source)
+                self.navd_active = False
+                self.route_source = "external" if navi_points else "none"
+                self.external_route_pending_until = time.monotonic() + 5.0 if navi_points else 0.0
               print("Received points:", len(self.navi_points))
               #print("Received points:", self.navi_points)
 
@@ -1110,10 +1145,9 @@ class CarrotMan:
               #self.pm.send('navRoute', msg)
               """
 
-              if len(coords):
-                dest = coords[-1]
-                dest['place_name'] = "External Navi"
-                self.params.put("NavDestination", json.dumps(dest))
+              store_external_route_destination(self.params, coords)
+              conn.sendall(b"OK")
+              cloudlog.event("carrot.external_route_received", source=addr[0], points=len(navi_points))
 
             except Exception as e:
               print(e)

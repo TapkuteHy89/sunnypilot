@@ -2,6 +2,7 @@ from importlib.resources import files
 import json
 import os
 import re
+import string
 from typing import TYPE_CHECKING
 from openpilot.common.basedir import BASEDIR
 from openpilot.common.swaglog import cloudlog
@@ -41,7 +42,45 @@ PLURAL_SELECTORS = {
   'zh-CHS': lambda n: 0,
   'ko': lambda n: 0,
   'ja': lambda n: 0,
+  'vi': lambda n: 0,
 }
+
+FORMATTER = string.Formatter()
+
+
+def _compile_formatted_source(source: str) -> re.Pattern[str] | None:
+  """Build a matcher for an alert after its Python placeholders were formatted."""
+  try:
+    parsed = list(FORMATTER.parse(source))
+  except ValueError:
+    return None
+  if not any(field_name is not None for _, field_name, _, _ in parsed):
+    return None
+
+  pattern = ""
+  for literal, field_name, _, _ in parsed:
+    pattern += re.escape(literal)
+    if field_name is not None:
+      pattern += "(.+?)"
+  return re.compile(f"^{pattern}$", re.DOTALL)
+
+
+def _substitute_captures(template: str, captures: tuple[str, ...]) -> str:
+  """Insert already-formatted values without applying format specs a second time."""
+  output: list[str] = []
+  capture_index = 0
+  for literal, field_name, _, _ in FORMATTER.parse(template):
+    output.append(literal)
+    if field_name is not None:
+      try:
+        index = int(field_name) if field_name else capture_index
+      except ValueError:
+        index = capture_index
+      if index >= len(captures):
+        return template
+      output.append(captures[index])
+      capture_index += 1
+  return ''.join(output)
 
 
 def _parse_quoted(s: str) -> str:
@@ -158,6 +197,7 @@ class Multilang:
     self.codes: dict[str, str] = {}
     self._translations: dict[str, str] = {}
     self._plurals: dict[str, list[str]] = {}
+    self._formatted_translations: list[tuple[re.Pattern[str], str]] = []
     self._plural_selector = PLURAL_SELECTORS.get('en', lambda n: 0)
     self._load_languages()
 
@@ -172,12 +212,18 @@ class Multilang:
     try:
       po_path = TRANSLATIONS_DIR.joinpath(f'app_{self._language}.po')
       self._translations, self._plurals = load_translations(po_path)
+      self._formatted_translations = []
+      for source, translated in self._translations.items():
+        pattern = _compile_formatted_source(source)
+        if pattern is not None:
+          self._formatted_translations.append((pattern, translated))
       self._plural_selector = PLURAL_SELECTORS.get(self._language, lambda n: 0)
       cloudlog.debug(f"Loaded translations for language: {self._language}")
     except FileNotFoundError:
       cloudlog.error(f"No translation file found for language: {self._language}, using default.")
       self._translations = {}
       self._plurals = {}
+      self._formatted_translations = []
 
   def change_language(self, language_code: str) -> None:
     self._params.put("LanguageSetting", language_code, block=True)
@@ -186,6 +232,17 @@ class Multilang:
 
   def tr(self, text: str) -> str:
     return self._translations.get(text, text) or text
+
+  def trf(self, text: str) -> str:
+    """Translate exact text or a message whose format fields are already rendered."""
+    translated = self.tr(text)
+    if translated != text:
+      return translated
+    for pattern, template in self._formatted_translations:
+      match = pattern.fullmatch(text)
+      if match is not None:
+        return _substitute_captures(template, match.groups())
+    return text
 
   def trn(self, singular: str, plural: str, n: int) -> str:
     if singular in self._plurals:
@@ -209,7 +266,7 @@ class Multilang:
 multilang = Multilang()
 multilang.setup()
 
-tr, trn = multilang.tr, multilang.trn
+tr, trn, trf = multilang.tr, multilang.trn, multilang.trf
 
 
 # no-op marker for static strings translated later

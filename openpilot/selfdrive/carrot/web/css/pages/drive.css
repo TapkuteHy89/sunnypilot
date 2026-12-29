@@ -1180,3 +1180,4 @@ body[data-page="carrot"] #driveHudCard.driveHudCard--loading {
   box-shadow: 0 0 10px rgba(255, 107, 107, 0.48);
   animation: record-blink 1s steps(1, end) infinite;
 }
+

@@ -41,8 +41,16 @@ class TrafficState(Enum):
 
 A_CRUISE_MAX_BP_CARROT = [0., 10 * CV.KPH_TO_MS, 40 * CV.KPH_TO_MS, 60 * CV.KPH_TO_MS, 80 * CV.KPH_TO_MS, 110 * CV.KPH_TO_MS, 140 * CV.KPH_TO_MS]
 
+
+def should_apply_carrot_speed(navigation_source: str, desired_source: str) -> bool:
+  # Local OSM geometry is already consumed by sunnypilot SCC-M. Applying the
+  # Carrot route result as well creates a second independent curve-speed
+  # authority and can select an unexpectedly low target.
+  return not (navigation_source == "osm-local" and desired_source == "route")
+
+
 class CarrotPlanner:
-  def __init__(self, allow_traffic_light_stopping=True):
+  def __init__(self):
     self.params = UnifiedParams()
     self.params_count = 0
     self.frame = 0
@@ -111,10 +119,6 @@ class CarrotPlanner:
     self.cruiseMaxVals6 = 0.6
 
     self.trafficLightDetectMode = 2 # 0: None, 1:Stop, 2:Stop&Go
-    # Traffic-light recognition is also useful as a driver warning on cars
-    # that retain stock longitudinal control. Only cars with an actual
-    # openpilot gas/brake actuator may turn that recognition into an MPC stop.
-    self.allow_traffic_light_stopping = allow_traffic_light_stopping
     self.trafficState_carrot = 0
     self.carrot_stay_stop = False
 
@@ -180,7 +184,8 @@ class CarrotPlanner:
       self.params_count = 0
 
   def get_carrot_accel(self, v_ego):
-    cruiseMaxVals = [self.cruiseMaxVals0, self.cruiseMaxVals1, self.cruiseMaxVals2, self.cruiseMaxVals3, self.cruiseMaxVals4, self.cruiseMaxVals5, self.cruiseMaxVals6]
+    cruiseMaxVals = [self.cruiseMaxVals0, self.cruiseMaxVals1, self.cruiseMaxVals2, self.cruiseMaxVals3,
+                     self.cruiseMaxVals4, self.cruiseMaxVals5, self.cruiseMaxVals6]
     factor = self.myHighModeFactor if self.myDrivingMode == DrivingMode.High else self.mySafeFactor
     return np.interp(v_ego, A_CRUISE_MAX_BP_CARROT, cruiseMaxVals) * factor
 
@@ -305,7 +310,8 @@ class CarrotPlanner:
       atc_active = self.activeCarrot > 1 and 0 < self.xDistToTurn < 100
       self.atcType = carrot_man.atcType
 
-      v_cruise_kph = min(v_cruise_kph, carrot_man.desiredSpeed)
+      if should_apply_carrot_speed(carrot_man.navigationSource, carrot_man.desiredSource):
+        v_cruise_kph = min(v_cruise_kph, carrot_man.desiredSpeed)
 
     return v_cruise_kph, atc_active
 
@@ -464,16 +470,11 @@ class CarrotPlanner:
       if lead_detected:
         self.xState = XState.lead
       elif self.trafficState == TrafficState.red and abs(carstate.steeringAngleDeg) < 30 and self.traffic_starting_count == 0:
-        if self.allow_traffic_light_stopping:
+        # Informational only. Native openpilot E2E model action owns all
+        # traffic-light deceleration, standstill, and launch decisions.
+        if trafficState_last != TrafficState.red:
           self.events.add(EventName.trafficStopping)
-          self.xState = XState.e2eStop
-          self.actual_stop_distance = self.xStop
-        else:
-          # Alert only: stock-longitudinal ports cannot safely honor a fake
-          # stop obstacle. Keep trafficState visible, but leave MPC cruising.
-          if trafficState_last != TrafficState.red:
-            self.events.add(EventName.trafficStopping)
-          self.xState = XState.e2eCruise
+        self.xState = XState.e2eCruise
       else:
         self.xState = XState.e2eCruise
 

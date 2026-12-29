@@ -28,6 +28,7 @@ MIN_GAIN = 0.65
 ERROR_DEADBAND = 0.025
 MIN_NEUTRAL_LUMA = 20.0
 MIN_FALLBACK_LUMA = 15.0
+MIN_NEUTRAL_SAMPLES = 200
 
 SOURCES = (
   {
@@ -66,7 +67,7 @@ def read_gains(source: dict) -> tuple[float, float, float]:
 def write_gains(source: dict, gains: tuple[float, float, float]) -> None:
   gain_file = source["gain_file"]
   temporary = gain_file.with_suffix(".awb-tmp")
-  temporary.write_text("%.4f %.4f %.4f\n" % gains)
+  temporary.write_text("{:.4f} {:.4f} {:.4f}\n".format(*gains))
   temporary.chmod(0o644)
   os.replace(temporary, gain_file)
 
@@ -83,7 +84,7 @@ def sample_indices(width: int, height: int, stride: int, uv_offset: int) -> tupl
   return yy * stride + xx, uv_offset + (yy // 2) * stride + xx
 
 
-def neutral_mean(frame) -> tuple[np.ndarray, int, float, float]:
+def neutral_mean(frame) -> tuple[np.ndarray | None, int, float, float]:
   y_index, uv_index = sample_indices(frame.width, frame.height, frame.stride, frame.uv_offset)
   # Current msgq exposes VisionBuf.data as a memoryview. Convert it to a
   # zero-copy ndarray before using vector indices; indexing a memoryview with
@@ -115,9 +116,10 @@ def neutral_mean(frame) -> tuple[np.ndarray, int, float, float]:
     luma_floor = MIN_FALLBACK_LUMA
     mask = (luma >= luma_floor) & (luma <= 240.0) & (saturation <= 25.0)
   count = int(mask.sum())
-  if count < 200:
-    raise RuntimeError(f"too few near-neutral pixels: {count}")
-  return pixels[mask].mean(axis=0), count, count / len(pixels), luma_floor
+  sample_fraction = count / len(pixels)
+  if count < MIN_NEUTRAL_SAMPLES:
+    return None, count, sample_fraction, luma_floor
+  return pixels[mask].mean(axis=0), count, sample_fraction, luma_floor
 
 
 def save_status(payload: dict) -> None:
@@ -137,6 +139,7 @@ def run_controller(clients: list[tuple[dict, VisionIpcClient]]) -> None:
       "filtered_error_r": 0.0,
       "filtered_error_b": 0.0,
       "update_count": 0,
+      "skip_count": 0,
     }
 
   while True:
@@ -149,6 +152,33 @@ def run_controller(clients: list[tuple[dict, VisionIpcClient]]) -> None:
         raise RuntimeError(f"{source['source_stream']} ended")
 
       mean, sample_count, sample_fraction, luma_floor = neutral_mean(frame)
+      if mean is None:
+        state["skip_count"] += 1
+        source_status = {
+          "source_stream": source["source_stream"],
+          "gain_file": str(source["gain_file"]),
+          "updates": state["update_count"],
+          "gain_file_order": "G B R",
+          "gains_g_b_r": [round(state["gain_g"], 4), round(state["gain_b"], 4), round(state["gain_r"], 4)],
+          "measurement_valid": False,
+          "neutral_mean_rgb": None,
+          "neutral_samples": sample_count,
+          "neutral_fraction": round(sample_fraction, 4),
+          "neutral_luma_floor": round(luma_floor, 3),
+          "skipped_measurements": state["skip_count"],
+          "wrote_gain_file": False,
+        }
+        stream_status[source["name"]] = source_status
+        if state["skip_count"] <= 3 or state["skip_count"] % 20 == 0:
+          cloudlog.event(
+            "camera_awbd_insufficient_neutral_pixels",
+            source=source["name"],
+            neutral_samples=sample_count,
+            neutral_fraction=round(sample_fraction, 4),
+            skipped_measurements=state["skip_count"],
+          )
+        continue
+
       red, green, blue = (float(value) for value in mean)
       error_r = math.log(max(green, 1.0) / max(red, 1.0))
       error_b = math.log(max(green, 1.0) / max(blue, 1.0))
@@ -173,10 +203,12 @@ def run_controller(clients: list[tuple[dict, VisionIpcClient]]) -> None:
         "updates": state["update_count"],
         "gain_file_order": "G B R",
         "gains_g_b_r": [round(state["gain_g"], 4), round(state["gain_b"], 4), round(state["gain_r"], 4)],
+        "measurement_valid": True,
         "neutral_mean_rgb": [round(red, 3), round(green, 3), round(blue, 3)],
         "neutral_samples": sample_count,
         "neutral_fraction": round(sample_fraction, 4),
         "neutral_luma_floor": round(luma_floor, 3),
+        "skipped_measurements": state["skip_count"],
         "filtered_log_error_r": round(state["filtered_error_r"], 5),
         "filtered_log_error_b": round(state["filtered_error_b"], 5),
         "wrote_gain_file": changed,

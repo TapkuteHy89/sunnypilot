@@ -22,17 +22,12 @@ ALLOWED_SPEED_THRESHOLD = 1.8  # m/s, ~4 MPH
 HYST_GAP = 0.0  # currently disabled; TODO-SP: might need to be brand-specific
 INACTIVE_TIMER = 0.4
 MIN_VALID_TARGET = 1.0
-# Route 10d briefly lost Vision curve state for 1.94 s, then re-entered the
-# same turn. Keep the latched curve target through that observed blind spot.
-CURVE_EXIT_CONFIRM_TIME = 2.25
+CURVE_EXIT_CONFIRM_TIME = 1.0
 CURVE_EXIT_CONFIRM_FRAMES = max(1, round(CURVE_EXIT_CONFIRM_TIME / DT_CTRL))
-
 CURVE_SOURCES = (
   LongitudinalPlanSource.sccVision,
   LongitudinalPlanSource.sccMap,
 )
-
-
 SEND_BUTTONS = {
   State.increasing: SendButtonState.increase,
   State.decreasing: SendButtonState.decrease,
@@ -91,10 +86,9 @@ class IntelligentCruiseButtonManagement:
       if curve_target_selected:
         self.curve_min_target_ms = min(self.curve_min_target_ms, plan_target_ms)
 
-      # The selected longitudinal source can briefly return to cruise while
-      # Vision or Map is still in a turn state. Retain the lowest target and
-      # require both controllers to stay clear for a full confirmation window
-      # before any RES/+ command is allowed.
+      # A source can briefly return to cruise while Vision or Map is still in
+      # a curve state. Retain the lowest target so a quantized SET/- undershoot
+      # is never immediately reversed with RES/+ inside the same curve.
       if curve_control_active or curve_target_selected:
         self.curve_exit_counter = 0
         self.curve_exit_confirmed = False
@@ -108,8 +102,6 @@ class IntelligentCruiseButtonManagement:
           self.abort_cycle()
           command_target_ms = current_setpoint_ms
       else:
-        # A 5 km/h OEM SET/- step can undershoot the continuously calculated
-        # target. Never counter it with RES/+ before curve exit is confirmed.
         command_target_ms = min(self.curve_min_target_ms, current_setpoint_ms)
 
       self.target_command_valid = self.curve_cycle_active
@@ -184,7 +176,8 @@ class IntelligentCruiseButtonManagement:
              not CC.cruiseControl.override and not CC.cruiseControl.cancel and not CC.cruiseControl.resume)
     button_pressed = any(self.cruise_button_timers[k] > 0 for k in self.cruise_button_timers)
 
-    if button_pressed or not CC.longActive or not plan_valid or force_decel or CC.cruiseControl.cancel:
+    if (button_pressed or not CC.longActive or not plan_valid or force_decel or
+        CC.cruiseControl.cancel or CC.cruiseControl.override):
       self.abort_cycle()
 
     self.is_ready = ready and not button_pressed

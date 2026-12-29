@@ -1,12 +1,13 @@
 import json
 import re
 import string
+import tempfile
 from pathlib import Path
 
 
 from openpilot.common.parameterized import parameterized
 from openpilot.common.test import OpenpilotTestCase
-from openpilot.selfdrive.ui.translations.potools import parse_po
+from openpilot.selfdrive.ui.translations.potools import extract_strings, parse_po
 from openpilot.system.ui.lib.multilang import LANGUAGES_FILE, TRANSLATIONS_DIR
 
 PERCENT_PLACEHOLDER_RE = re.compile(r"%(?:n|\d+)")
@@ -103,3 +104,33 @@ class TestTranslations(OpenpilotTestCase):
     assert not matches, (
       f"{po_path.name}: found '@...;' entity typo(s): {', '.join(sorted(set(matches)))}"
     )
+
+  def test_dynamic_constants_and_formatted_strings_are_extracted(self):
+    source = '''
+DESCRIPTIONS = {"warning": "Check the brakes"}
+PREFIX = "First " + "second"
+tr(DESCRIPTIONS["warning"])
+tr(PREFIX)
+trf(f"Backing up {progress}%")
+'''
+    with tempfile.TemporaryDirectory() as tmpdir:
+      source_path = Path(tmpdir) / "ui.py"
+      source_path.write_text(source, encoding="utf-8")
+      entries = extract_strings(["ui.py"], tmpdir)
+
+    msgids = {entry.msgid for entry in entries}
+    assert {"Check the brakes", "First second", "Backing up {}%"} <= msgids
+
+  def test_offroad_alerts_are_in_vietnamese_catalog(self):
+    alert_path = PO_DIR.parent.parent / "selfdrived" / "alerts_offroad.json"
+    alerts = json.loads(alert_path.read_text(encoding="utf-8"))
+    _, pot_entries = parse_po(PO_DIR / "app.pot")
+    _, vi_entries = parse_po(PO_DIR / "app_vi.po")
+    pot_msgids = {entry.msgid for entry in pot_entries}
+    vi_by_msgid = {entry.msgid: entry for entry in vi_entries}
+
+    for config in alerts.values():
+      text = config.get("text", "")
+      assert text in pot_msgids
+      assert text in vi_by_msgid
+      assert vi_by_msgid[text].msgstr

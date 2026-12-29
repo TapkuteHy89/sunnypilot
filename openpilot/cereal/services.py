@@ -65,6 +65,7 @@ _services: dict[str, tuple] = {
   "onroadEvents": (True, 1., 1),
   "carParams": (True, 0.02, 1),
   "narrowRoadCameraState": (True, 20., 20),
+  # Mi 8 extends the vendor S5K3T1 frame length for a true 20 Hz cabin stream.
   "cabinCameraState": (True, 20., 20),
   "cabinEncodeIdx": (False, 20., 1),
   "driverStateV2": (True, 20., 10),
@@ -94,6 +95,10 @@ _services: dict[str, tuple] = {
   "carControlSP": (True, 100., 10),
   "carStateSP": (True, 100., 10),
   "liveMapDataSP": (True, 1., 1),
+  # Mi 8 uses legacy unprefixed msgq, where mapd v2 allocates 10 MiB segments.
+  "mapdExtendedOut": (False, 1., None, QueueSize.BIG),
+  "mapdIn": (False, 0., None, QueueSize.BIG),
+  "mapdOut": (True, 20., 20, QueueSize.BIG),
   "modelDataV2SP": (True, 20., None, QueueSize.BIG),
   "liveLocationKalman": (True, 20.),
 
