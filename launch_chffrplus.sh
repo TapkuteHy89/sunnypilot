@@ -77,22 +77,10 @@ function launch {
     export PATH="$VIRTUAL_ENV/bin:$PATH"
   fi
 
-  # raylib 6's comma backend selects an EGL config that the SDM845/Mi 8
-  # display stack does not expose. The device image ships a comma raylib 5.5
-  # backend which has the same Python API used by the current UI and has been
-  # validated as a magic DRM client on this panel. Prefer only those two
-  # packages on non-comma /TICI compatibility devices; keep every other
-  # dependency in the isolated current-sunnypilot venv.
+  # On the Mi 8, video2 is camera sync and video0 is the display rotator.
   if [ -f /TICI ] && [ -r /proc/device-tree/model ] && \
-     ! grep -aqi 'comma' /proc/device-tree/model && \
-     [ -d /usr/local/venv/lib/python3.12/site-packages/raylib ] && \
-     [ -d /usr/local/venv/lib/python3.12/site-packages/pyray ]; then
-    MI8_RAYLIB_COMPAT=/tmp/mi8-raylib-py
-    rm -rf "$MI8_RAYLIB_COMPAT"
-    mkdir -p "$MI8_RAYLIB_COMPAT"
-    ln -s /usr/local/venv/lib/python3.12/site-packages/raylib "$MI8_RAYLIB_COMPAT/raylib"
-    ln -s /usr/local/venv/lib/python3.12/site-packages/pyray "$MI8_RAYLIB_COMPAT/pyray"
-    export PYTHONPATH="$MI8_RAYLIB_COMPAT:$PYTHONPATH"
+     grep -aqi 'xiaomi.*dipper' /proc/device-tree/model; then
+    "$DIR/.venv/bin/python3" "$DIR/openpilot/system/ui/mi8_raylib.py" || exit 1
   fi
 
   # submodule package symlinks for PYTHONPATH imports on device.
