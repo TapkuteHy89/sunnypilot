@@ -226,7 +226,7 @@ class ModelState(ModelStateBase):
     offset = 0
     for name, shape in shapes.items():
       self.npy[name] = np.ndarray(shape, dtype=np.float32, buffer=self.packed_input, offset=offset)
-      self.input_queues[name] = input_view(self.input_device._buffer(), shape, dtypes.float32, offset)
+      self.input_queues[name] = input_view(self.input_device, shape, dtypes.float32, offset)
       offset += round_up(self.npy[name].nbytes, 128)
     self.frames = {}
     frame_inputs = {}
