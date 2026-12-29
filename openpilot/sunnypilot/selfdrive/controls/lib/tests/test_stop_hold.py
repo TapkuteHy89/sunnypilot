@@ -29,9 +29,7 @@ class TestStopHold(OpenpilotTestCase):
   def test_planner_output_debounced(self):
     planner = object.__new__(LongitudinalPlanner)
     planner.stop_hold = StopHold()
-    planner.output_should_stop = True
-    planner.output_should_stop = False
-    assert planner.output_should_stop
-    for _ in range(RELEASE_DEBOUNCE_FRAMES):
-      planner.output_should_stop = False
-    assert not planner.output_should_stop
+    assert planner.debounce_stop(True)
+    out = [planner.debounce_stop(False) for _ in range(RELEASE_DEBOUNCE_FRAMES)]
+    assert all(out[:-1])
+    assert not out[-1]

@@ -138,6 +138,9 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.a_desired_trajectory = np.zeros(CONTROL_N)
     self.j_desired_trajectory = np.zeros(CONTROL_N)
 
+  def debounce_stop(self, should_stop: bool) -> bool:
+    return self.stop_hold.update(should_stop)
+
   def update(self, sm):
     # A transient veto limits the command sent to LongControl. Feeding it
     # back into the cruise and MPC state can weaken subsequent deceleration.
@@ -448,7 +451,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
                      d_rel=guard_lead.dRel, v_lead=guard_lead.vLeadK, radar=guard_lead.radar,
                      requested_accel=output_a_target)
     self.baic_stop_distance_active = guard_active
-    self.output_should_stop = self.stop_hold.update(self.output_should_stop)
+    self.output_should_stop = self.debounce_stop(self.output_should_stop)
     if self.CP.brand == "baic":
       # Filter only the release from a stop, after all braking candidates are resolved.
       has_lead, launch_lead = baic_launch_target(
@@ -507,6 +510,8 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     longitudinalPlan.fcw = self.fcw
 
     longitudinalPlan.aTarget = float(self.output_a_target)
+    if self.is_baic:
+      longitudinalPlan.accelBoost = float(self.accel_boost.total_boost)
     longitudinalPlan.shouldStop = bool(self.output_should_stop)
     longitudinalPlan.allowBrake = True
 
