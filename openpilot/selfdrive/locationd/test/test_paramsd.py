@@ -7,7 +7,6 @@ from openpilot.cereal import messaging
 from openpilot.selfdrive.locationd.paramsd import retrieve_initial_vehicle_params
 from openpilot.selfdrive.locationd.models.car_kf import CarKalman
 from openpilot.common.params import Params
-from opendbc.car.structs import car
 
 
 def get_random_vehicle_parameters(CP):

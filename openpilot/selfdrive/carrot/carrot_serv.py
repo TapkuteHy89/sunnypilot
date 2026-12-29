@@ -1,5 +1,4 @@
 import fcntl
-import json
 import math
 import os
 import socket
@@ -8,7 +7,6 @@ import subprocess
 import threading
 import time
 import numpy as np
-from datetime import datetime
 
 from ftplib import FTP
 from openpilot.cereal import log

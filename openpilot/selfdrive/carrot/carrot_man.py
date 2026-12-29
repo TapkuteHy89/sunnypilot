@@ -327,7 +327,7 @@ class CarrotMan:
         return radar_data
 
     except Exception as e:
-        debug_print(f"获取雷达数据错误: {e}")
+        cloudlog.warning("Carrot radar data unavailable: %s", e)
         return {'points': [], 'tracks': [], 'leads': [], 'timestamp': time.time(), 'error': str(e)}
 
   def get_data_amap_navi(self):

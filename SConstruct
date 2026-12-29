@@ -304,7 +304,8 @@ SConscript([
 ])
 
 if arch == 'comma_arm64':
-  SConscript(['openpilot/sunnypilot/selfdrive/locationd/SConscript'])
+  SConscript(['openpilot/sunnypilot/common/transformations/SConscript',
+             'openpilot/sunnypilot/selfdrive/locationd/SConscript'])
 
 # Build desktop-only tools
 if GetOption('extras') and arch != "comma_arm64":
